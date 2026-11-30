@@ -1,0 +1,437 @@
+"""Configuration loader, validation, and shared utilities for local-ai-orchestrator."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])")
+EFFORT_LEVELS = ("low", "medium", "high")
+BACKENDS = ("opencode", "pi", "sdk")
+ENDPOINT_APIS = ("llama-swap", "openai")
+ROLE_MODES = ("read-only", "edit")
+WAKE_TYPES = ("upsnap", "command")
+__version__ = "0.1.0"  # x-release-please-version
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def default_config_path() -> Path:
+    override = os.environ.get("LOCAL_AI_CONFIG", "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "local-ai-orchestrator" / "config.json"
+
+
+def default_sdk_venv_path() -> Path:
+    override = os.environ.get("LOCAL_AI_SDK_VENV", "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "share"
+    preferred = base / "local-ai-orchestrator" / "sdk-venv"
+    legacy = base / "local-ai" / "sdk-venv"
+    if preferred.is_dir() or not legacy.is_dir():
+        return preferred
+    return legacy
+
+
+def default_pi_scout_skill_path() -> Path:
+    override = os.environ.get("LOCAL_AI_PI_SCOUT_SKILL", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return repo_root() / "skills" / "pi-read-only-scout" / "SKILL.md"
+
+
+def sanitize_output(text: str, max_chars: int = 12000) -> str:
+    cleaned = ANSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    omitted = len(cleaned) - max_chars
+    return f"{cleaned[:max_chars]}\n\n...[truncated {omitted} chars; limit={max_chars}]"
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    """Parse a simple KEY=VALUE .env file (supporting quotes and comments)."""
+    result: dict[str, str] = {}
+    if not path.is_file():
+        return result
+    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key:
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        result[key] = value
+    return result
+
+
+def http_request_json(
+    url: str,
+    timeout: float,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: dict[str, Any] | None = None,
+) -> tuple[bool, int | None, Any, str | None]:
+    req_headers = dict(headers or {})
+    data: bytes | None = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        req_headers.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return True, resp.status, json.loads(raw), None
+            except json.JSONDecodeError:
+                return True, resp.status, raw, None
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        return False, exc.code, err_body, f"HTTP {exc.code}: {sanitize_output(err_body, 500)}"
+    except Exception as exc:  # noqa: BLE001
+        return False, None, None, str(exc)
+
+
+def http_get_json(
+    url: str,
+    timeout: float,
+    headers: dict[str, str] | None = None,
+) -> tuple[bool, int | None, Any, str | None]:
+    return http_request_json(url, timeout=timeout, method="GET", headers=headers)
+
+
+@dataclass(frozen=True)
+class WakeConfig:
+    type: str  # "upsnap" | "command"
+    env_file: Path | None = None
+    url: str | None = None
+    device_ip: str | None = None
+    device_id: str | None = None
+    device_name: str | None = None
+    auth_collection: str = "users"
+    command: list[str] | str | None = None
+    timeout_seconds: int = 120
+    poll_interval_seconds: int = 3
+
+
+@dataclass(frozen=True)
+class EndpointConfig:
+    name: str
+    url: str
+    api: str = "openai"  # "llama-swap" | "openai"
+    api_key: str = "local"
+    api_key_env: str | None = None
+    prewarm_path: str | None = None
+    mutually_exclusive_models: bool = False
+    description: str = ""
+    wake: WakeConfig | None = None
+
+    @property
+    def openai_base_url(self) -> str:
+        base = self.url.rstrip("/")
+        return base if base.endswith("/v1") else f"{base}/v1"
+
+    @property
+    def management_base_url(self) -> str:
+        base = self.url.rstrip("/")
+        return base[:-3] if base.endswith("/v1") else base
+
+    def resolved_api_key(self) -> str:
+        if self.api_key_env:
+            val = os.environ.get(self.api_key_env, "").strip()
+            if val:
+                return val
+        return self.api_key or "local"
+
+    def auth_headers(self) -> dict[str, str]:
+        key = self.resolved_api_key()
+        if key and key != "local":
+            return {"Authorization": f"Bearer {key}"}
+        return {}
+
+
+@dataclass(frozen=True)
+class RoleConfig:
+    name: str
+    endpoint: str
+    provider: str
+    model: str
+    mode: str = "edit"  # "read-only" | "edit"
+    max_concurrency: int = 1
+    context_window: int = 65536
+    max_tokens: int = 32768
+    compaction_threshold: int = 48000
+    max_steps: int = 25
+    reasoning: bool = True
+    default_effort: str = "medium"
+    opencode_agent: str = "local-worker"
+    description: str = ""
+    system_instructions: str = ""
+
+    @property
+    def is_scout(self) -> bool:
+        return self.mode == "read-only"
+
+    @property
+    def model_spec(self) -> str:
+        return f"{self.provider}/{self.model}"
+
+
+@dataclass(frozen=True)
+class OrchestratorConfig:
+    config_path: Path
+    exists: bool
+    default_backend: str = "opencode"
+    max_output_chars: int = 12000
+    endpoints: dict[str, EndpointConfig] = field(default_factory=dict)
+    roles: dict[str, RoleConfig] = field(default_factory=dict)
+    load_error: str | None = None
+
+    def get_role(self, role_name: str) -> tuple[RoleConfig | None, EndpointConfig | None, str | None]:
+        if self.load_error:
+            return None, None, self.load_error
+        if not self.roles:
+            return (
+                None,
+                None,
+                f"No roles are configured. Create {self.config_path} (see examples/ in local-ai-orchestrator).",
+            )
+        role = self.roles.get(role_name)
+        if role is None:
+            available = ", ".join(sorted(self.roles))
+            return None, None, f"Unknown role '{role_name}'. Available roles: {available}."
+        endpoint = self.endpoints.get(role.endpoint)
+        if endpoint is None:
+            return (
+                None,
+                None,
+                f"Role '{role_name}' references unknown endpoint '{role.endpoint}' in {self.config_path}.",
+            )
+        return role, endpoint, None
+
+    def get_endpoint(self, endpoint_name: str) -> tuple[EndpointConfig | None, str | None]:
+        if self.load_error:
+            return None, self.load_error
+        if not self.endpoints:
+            return (
+                None,
+                f"No endpoints are configured. Create {self.config_path} (see examples/ in local-ai-orchestrator).",
+            )
+        ep = self.endpoints.get(endpoint_name)
+        if ep is None:
+            available = ", ".join(sorted(self.endpoints))
+            return None, f"Unknown endpoint '{endpoint_name}'. Available endpoints: {available}."
+        return ep, None
+
+
+def _default_system_instructions(role_name: str, mode: str, context_window: int) -> str:
+    if mode == "read-only":
+        return (
+            f"You are a strictly read-only diagnostic scout (role '{role_name}').\n"
+            "Rules:\n"
+            "- Never modify local files, cluster state, or remote host state.\n"
+            "- Keep reasoning concise and focused; stop once you have concrete evidence.\n"
+            "- Cite exact file paths, resource names, timestamps, and observed output.\n"
+            "Always return ONLY three concise Markdown sections with no extra preamble:\n"
+            "## Findings\n## Commands Run\n## Blockers"
+        )
+    return (
+        f"You are a bounded execution worker (role '{role_name}', {context_window} token context window).\n"
+        "Rules:\n"
+        "- Implement only the exact task and owned files specified in the prompt; do not touch unrelated files.\n"
+        "- Run focused verification commands and report exact observed outcomes.\n"
+        "- Never start long-lived background servers in bash; use in-process tests instead.\n"
+        "- Never commit, tag, push, run sudo, or invoke nested sub-agents.\n"
+        "Always return ONLY three concise Markdown sections with no extra preamble:\n"
+        "## Changes\n## Commands Run\n## Blockers"
+    )
+
+
+def _parse_wake(raw: Any, endpoint_name: str) -> WakeConfig | None:
+    if raw is None or raw is False:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"Endpoint '{endpoint_name}' wake must be an object.")
+    wake_type = str(raw.get("type", "upsnap")).strip().lower()
+    if wake_type not in WAKE_TYPES:
+        raise ValueError(f"Endpoint '{endpoint_name}' wake.type must be one of {WAKE_TYPES}, got {wake_type!r}.")
+
+    raw_env_file = raw.get("env_file")
+    env_file: Path | None = None
+    if raw_env_file:
+        env_file = Path(str(raw_env_file)).expanduser()
+    elif wake_type == "upsnap":
+        xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+        env_file = base / "local-ai-orchestrator" / "upsnap.env"
+
+    command = raw.get("command")
+    if wake_type == "command" and not command:
+        raise ValueError(f"Endpoint '{endpoint_name}' wake.type='command' requires a non-empty 'command'.")
+
+    return WakeConfig(
+        type=wake_type,
+        env_file=env_file,
+        url=str(raw["url"]).rstrip("/") if raw.get("url") else None,
+        device_ip=str(raw["device_ip"]).strip() if raw.get("device_ip") else None,
+        device_id=str(raw["device_id"]).strip() if raw.get("device_id") else None,
+        device_name=str(raw["device_name"]).strip() if raw.get("device_name") else None,
+        auth_collection=str(raw.get("auth_collection") or "users").strip(),
+        command=command,
+        timeout_seconds=max(5, int(raw.get("timeout_seconds", 120))),
+        poll_interval_seconds=max(1, int(raw.get("poll_interval_seconds", 3))),
+    )
+
+
+def parse_config_dict(raw: dict[str, Any], config_path: Path, exists: bool = True) -> OrchestratorConfig:
+    env_backend = os.environ.get("LOCAL_AI_BACKEND", "").strip().lower()
+    raw_backend = env_backend or str(raw.get("default_backend", "opencode")).strip().lower()
+    if raw_backend not in BACKENDS:
+        raise ValueError(f"default_backend must be one of {BACKENDS}, got {raw_backend!r}.")
+
+    env_max_chars = os.environ.get("LOCAL_AI_MAX_OUTPUT_CHARS", "").strip()
+    max_output_chars = max(
+        1000,
+        int(env_max_chars) if env_max_chars else int(raw.get("max_output_chars", 12000)),
+    )
+
+    raw_endpoints = raw.get("endpoints") or {}
+    if not isinstance(raw_endpoints, dict):
+        raise ValueError("'endpoints' must be a JSON object mapping endpoint names to configs.")
+
+    endpoints: dict[str, EndpointConfig] = {}
+    for ep_name, ep_val in raw_endpoints.items():
+        if not isinstance(ep_val, dict):
+            raise ValueError(f"Endpoint '{ep_name}' must be an object.")
+        url = str(ep_val.get("url") or "").strip().rstrip("/")
+        if not url:
+            raise ValueError(f"Endpoint '{ep_name}' is missing required 'url'.")
+        api = str(ep_val.get("api") or "openai").strip().lower()
+        if api not in ENDPOINT_APIS:
+            raise ValueError(f"Endpoint '{ep_name}' api must be one of {ENDPOINT_APIS}, got {api!r}.")
+
+        if "prewarm_path" in ep_val:
+            prewarm_path = str(ep_val["prewarm_path"]) if ep_val["prewarm_path"] else None
+        else:
+            prewarm_path = "/upstream/{model}/health" if api == "llama-swap" else None
+
+        endpoints[ep_name] = EndpointConfig(
+            name=ep_name,
+            url=url,
+            api=api,
+            api_key=str(ep_val.get("api_key") or "local"),
+            api_key_env=str(ep_val["api_key_env"]).strip() if ep_val.get("api_key_env") else None,
+            prewarm_path=prewarm_path,
+            mutually_exclusive_models=bool(ep_val.get("mutually_exclusive_models", False)),
+            description=str(ep_val.get("description") or "").strip(),
+            wake=_parse_wake(ep_val.get("wake"), ep_name),
+        )
+
+    raw_roles = raw.get("roles") or {}
+    if not isinstance(raw_roles, dict):
+        raise ValueError("'roles' must be a JSON object mapping role names to configs.")
+
+    roles: dict[str, RoleConfig] = {}
+    for role_name, role_val in raw_roles.items():
+        if not isinstance(role_val, dict):
+            raise ValueError(f"Role '{role_name}' must be an object.")
+        endpoint_name = str(role_val.get("endpoint") or "").strip()
+        if not endpoint_name:
+            raise ValueError(f"Role '{role_name}' is missing required 'endpoint'.")
+        if endpoint_name not in endpoints:
+            raise ValueError(f"Role '{role_name}' references unknown endpoint '{endpoint_name}'.")
+        model = str(role_val.get("model") or "").strip()
+        if not model:
+            raise ValueError(f"Role '{role_name}' is missing required 'model'.")
+
+        mode = str(role_val.get("mode") or "edit").strip().lower()
+        if mode not in ROLE_MODES:
+            raise ValueError(f"Role '{role_name}' mode must be one of {ROLE_MODES}, got {mode!r}.")
+
+        context_window = max(2048, int(role_val.get("context_window", 65536)))
+        default_max_tokens = min(32768, max(1024, context_window // 2))
+        max_tokens = max(256, int(role_val.get("max_tokens", default_max_tokens)))
+        default_compaction = int(context_window * 0.75)
+        compaction_threshold = max(1024, int(role_val.get("compaction_threshold", default_compaction)))
+        max_concurrency = max(1, int(role_val.get("max_concurrency", 1)))
+        max_steps = max(1, int(role_val.get("max_steps", 15 if mode == "read-only" else 25)))
+        default_effort = str(role_val.get("default_effort") or "medium").strip().lower()
+        if default_effort not in EFFORT_LEVELS:
+            raise ValueError(f"Role '{role_name}' default_effort must be one of {EFFORT_LEVELS}.")
+
+        provider = str(role_val.get("provider") or endpoint_name).strip()
+        default_agent = "local-scout" if mode == "read-only" else "local-worker"
+        opencode_agent = str(role_val.get("opencode_agent") or default_agent).strip()
+        system_instructions = str(role_val.get("system_instructions") or "").strip()
+        if not system_instructions:
+            system_instructions = _default_system_instructions(role_name, mode, context_window)
+
+        roles[role_name] = RoleConfig(
+            name=role_name,
+            endpoint=endpoint_name,
+            provider=provider,
+            model=model,
+            mode=mode,
+            max_concurrency=max_concurrency,
+            context_window=context_window,
+            max_tokens=max_tokens,
+            compaction_threshold=compaction_threshold,
+            max_steps=max_steps,
+            reasoning=bool(role_val.get("reasoning", True)),
+            default_effort=default_effort,
+            opencode_agent=opencode_agent,
+            description=str(role_val.get("description") or "").strip(),
+            system_instructions=system_instructions,
+        )
+
+    return OrchestratorConfig(
+        config_path=config_path,
+        exists=exists,
+        default_backend=raw_backend,
+        max_output_chars=max_output_chars,
+        endpoints=endpoints,
+        roles=roles,
+    )
+
+
+def load_config(path: Path | None = None) -> OrchestratorConfig:
+    cfg_path = path or default_config_path()
+    if not cfg_path.is_file():
+        env_backend = os.environ.get("LOCAL_AI_BACKEND", "opencode").strip().lower() or "opencode"
+        return OrchestratorConfig(
+            config_path=cfg_path,
+            exists=False,
+            default_backend=env_backend if env_backend in BACKENDS else "opencode",
+            load_error=None,
+        )
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("Top-level config.json value must be a JSON object.")
+        return parse_config_dict(raw, config_path=cfg_path, exists=True)
+    except Exception as exc:  # noqa: BLE001
+        return OrchestratorConfig(
+            config_path=cfg_path,
+            exists=True,
+            load_error=f"Failed to load {cfg_path}: {exc}",
+        )

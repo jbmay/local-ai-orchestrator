@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-test:
+    name: Python Check & Unit Tests (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Byte-compile Python sources and tests
+        run: python3 -m py_compile src/*.py tests/*.py
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: CLI smoke checks
+        run: |
+          ./bin/local-ai-worker --version
+          ./bin/local-ai-worker --config examples/config.single-host.json --list-roles
+          ./bin/local-ai-worker --config examples/config.dual-host-wol.json --list-roles
+
+  shell-and-packaging:
+    name: Shell Syntax, Packaging & Install Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Check shell script syntax
+        run: |
+          bash -n scripts/install.sh
+          sh -n bin/local-ai-mcp bin/local-ai-wake bin/local-ai-worker bin/local-ai-sdk-install
+
+      - name: Build release archives and verify checksums
+        run: |
+          TAG="v0.0.0-ci"
+          STAGING_DIR="$(mktemp -d)"
+          trap 'rm -rf "$STAGING_DIR"' EXIT
+          rm -rf dist-ci
+          mkdir -p dist-ci
+          FULL_NAME="local-ai-orchestrator-${TAG}"
+          FULL_STAGE="${STAGING_DIR}/full/${FULL_NAME}"
+          mkdir -p "${FULL_STAGE}/bin" "${FULL_STAGE}/src" "${FULL_STAGE}/scripts"
+          cp -a bin/local-ai-mcp bin/local-ai-wake bin/local-ai-worker bin/local-ai-sdk-install "${FULL_STAGE}/bin/"
+          chmod 755 "${FULL_STAGE}/bin/"*
+          cp -a src/*.py "${FULL_STAGE}/src/"
+          cp -a plugin.json rules skills agents examples LICENSE README.md version.txt "${FULL_STAGE}/"
+          if [ -f CHANGELOG.md ]; then
+            cp -a CHANGELOG.md "${FULL_STAGE}/"
+          fi
+          cp -a scripts/install.sh "${FULL_STAGE}/scripts/install.sh"
+          chmod 755 "${FULL_STAGE}/scripts/install.sh"
+          tar -czf "dist-ci/${FULL_NAME}.tar.gz" -C "${STAGING_DIR}/full" "${FULL_NAME}"
+          (cd "${STAGING_DIR}/full" && zip -qr "${GITHUB_WORKSPACE}/dist-ci/${FULL_NAME}.zip" "${FULL_NAME}")
+          PLUGIN_STAGE="${STAGING_DIR}/plugin/local-ai-orchestrator"
+          mkdir -p "${PLUGIN_STAGE}"
+          cp -a plugin.json rules skills LICENSE "${PLUGIN_STAGE}/"
+          tar -czf "dist-ci/local-ai-orchestrator-plugin-${TAG}.tar.gz" -C "${STAGING_DIR}/plugin" local-ai-orchestrator
+          (cd "${STAGING_DIR}/plugin" && zip -qr "${GITHUB_WORKSPACE}/dist-ci/local-ai-orchestrator-plugin-${TAG}.zip" local-ai-orchestrator)
+          (cd dist-ci && sha256sum * > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+
+      - name: Smoke-test packaged installer in isolated environment
+        run: |
+          tmp_root="$(mktemp -d)"
+          trap 'rm -rf "$tmp_root"' EXIT
+          tar -xzf dist-ci/local-ai-orchestrator-v0.0.0-ci.tar.gz -C "$tmp_root"
+          export HOME="$tmp_root/home"
+          export XDG_CONFIG_HOME="$tmp_root/xdg-config"
+          export GEMINI_CONFIG_DIR="$tmp_root/gemini-config"
+          export LOCAL_AI_BIN_DIR="$tmp_root/bin"
+          mkdir -p "$HOME"
+          "$tmp_root/local-ai-orchestrator-v0.0.0-ci/scripts/install.sh"
+          "$LOCAL_AI_BIN_DIR/local-ai-worker" --version
+          "$LOCAL_AI_BIN_DIR/local-ai-worker" --list-roles
+          jq empty "$GEMINI_CONFIG_DIR/mcp_config.json"
+          jq empty "$GEMINI_CONFIG_DIR/import_manifest.json"
+          test -f "$GEMINI_CONFIG_DIR/plugins/local-ai-orchestrator/plugin.json"
+          test -f "$GEMINI_CONFIG_DIR/plugins/local-ai-orchestrator/rules/AGENTS.md"
+          test -f "$GEMINI_CONFIG_DIR/plugins/local-ai-orchestrator/skills/local-ai-orchestrator/SKILL.md"
+
+  validate-manifests:
+    name: Validate JSON Manifests & Version Sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate JSON files
+        run: |
+          for f in \
+            plugin.json \
+            examples/config.single-host.json \
+            examples/config.dual-host-wol.json \
+            renovate.json \
+            release-please-config.json \
+            .release-please-manifest.json; do
+            echo "Checking $f"
+            jq empty "$f"
+          done
+
+      - name: Verify version synchronization
+        run: |
+          ver_txt="$(tr -d '[:space:]' < version.txt)"
+          ver_plugin="$(jq -r '.version' plugin.json)"
+          ver_manifest="$(jq -r '.["."]' .release-please-manifest.json)"
+          echo "version.txt=$ver_txt plugin.json=$ver_plugin manifest=$ver_manifest"
+          test "$ver_txt" = "$ver_plugin"
+          test "$ver_txt" = "$ver_manifest"

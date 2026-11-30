@@ -1,0 +1,167 @@
+variables:
+  - name: VERSION
+    default: "dev"
+  - name: DIST_DIR
+    default: "dist"
+
+tasks:
+  - name: lint
+    description: Byte-compile Python sources/tests and check shell script syntax
+    actions:
+      - cmd: python3 -m py_compile src/*.py tests/*.py
+      - cmd: bash -n scripts/install.sh
+      - cmd: sh -n bin/local-ai-mcp bin/local-ai-wake bin/local-ai-worker bin/local-ai-sdk-install
+
+  - name: test
+    description: Run all Python unit tests
+    actions:
+      - cmd: python3 -m unittest discover -s tests -v
+
+  - name: validate-plugins
+    description: Validate Antigravity plugin manifest, example configs, and automation JSON files
+    actions:
+      - cmd: |
+          if command -v agy >/dev/null 2>&1; then
+            agy plugin validate --strict .
+          else
+            echo "agy CLI not in PATH; skipping strict agy plugin validation"
+          fi
+      - cmd: |
+          for f in \
+            plugin.json \
+            examples/config.single-host.json \
+            examples/config.dual-host-wol.json \
+            renovate.json \
+            release-please-config.json \
+            .release-please-manifest.json; do
+            if command -v jq >/dev/null 2>&1; then
+              jq empty "$f"
+            elif command -v python3 >/dev/null 2>&1; then
+              python3 -m json.tool "$f" > /dev/null
+            else
+              echo "neither jq nor python3 found to validate $f" >&2
+              exit 1
+            fi
+          done
+
+  - name: check
+    description: Run lint, unit tests, and plugin/manifest validations
+    actions:
+      - task: lint
+      - task: test
+      - task: validate-plugins
+
+  - name: build-release
+    description: Package portable full and standalone agy plugin archives into DIST_DIR with SHA256SUMS.txt
+    actions:
+      - cmd: |
+          set -eu
+          case "${VERSION}" in
+            "" | *..* | */* | *\\*)
+              echo "Error: invalid VERSION '${VERSION}'." >&2
+              exit 2
+              ;;
+          esac
+          case "${DIST_DIR}" in
+            "" | "/" | "." | *..*)
+              echo "Error: invalid DIST_DIR '${DIST_DIR}'." >&2
+              exit 2
+              ;;
+          esac
+
+          STAGING_DIR=$(mktemp -d)
+          trap 'rm -rf "$STAGING_DIR"' EXIT
+
+          rm -rf "${DIST_DIR}"
+          mkdir -p "${DIST_DIR}"
+          OUT_DIR_ABS=$(cd "${DIST_DIR}" && pwd)
+
+          make_zip() {
+            if command -v zip >/dev/null 2>&1; then
+              (cd "$1" && zip -qr "$3" "$2")
+            else
+              python3 - "$1" "$2" "$3" <<'PY'
+          import stat
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          base_dir = Path(sys.argv[1])
+          folder_name = sys.argv[2]
+          dest_zip = Path(sys.argv[3])
+          root = base_dir / folder_name
+
+          with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for path in sorted(root.rglob("*")):
+                  rel = path.relative_to(base_dir).as_posix()
+                  st = path.lstat()
+                  info = zipfile.ZipInfo(rel + ("/" if path.is_dir() else ""))
+                  info.date_time = (2020, 1, 1, 0, 0, 0)
+                  info.external_attr = (stat.S_IFMT(st.st_mode) | stat.S_IMODE(st.st_mode)) << 16
+                  if path.is_dir():
+                      info.external_attr |= 0x10
+                      zf.writestr(info, b"")
+                  else:
+                      zf.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+          PY
+            fi
+          }
+
+          FULL_NAME="local-ai-orchestrator-${VERSION}"
+          FULL_STAGE="$STAGING_DIR/full/$FULL_NAME"
+          mkdir -p "$FULL_STAGE/bin" "$FULL_STAGE/src" "$FULL_STAGE/scripts"
+
+          cp -a bin/local-ai-mcp bin/local-ai-wake bin/local-ai-worker bin/local-ai-sdk-install "$FULL_STAGE/bin/"
+          chmod 755 "$FULL_STAGE/bin/"*
+          cp -a src/*.py "$FULL_STAGE/src/"
+          cp -a plugin.json rules skills agents examples LICENSE README.md version.txt "$FULL_STAGE/"
+          if [ -f CHANGELOG.md ]; then
+            cp -a CHANGELOG.md "$FULL_STAGE/"
+          fi
+          cp -a scripts/install.sh "$FULL_STAGE/scripts/install.sh"
+          chmod 755 "$FULL_STAGE/scripts/install.sh"
+
+          tar -czf "$OUT_DIR_ABS/${FULL_NAME}.tar.gz" -C "$STAGING_DIR/full" "$FULL_NAME"
+          make_zip "$STAGING_DIR/full" "$FULL_NAME" "$OUT_DIR_ABS/${FULL_NAME}.zip"
+
+          PLUGIN_STAGE="$STAGING_DIR/plugin/local-ai-orchestrator"
+          mkdir -p "$PLUGIN_STAGE"
+          cp -a plugin.json rules skills LICENSE "$PLUGIN_STAGE/"
+
+          PLUGIN_ARCHIVE_BASE="local-ai-orchestrator-plugin-${VERSION}"
+          tar -czf "$OUT_DIR_ABS/${PLUGIN_ARCHIVE_BASE}.tar.gz" -C "$STAGING_DIR/plugin" local-ai-orchestrator
+          make_zip "$STAGING_DIR/plugin" local-ai-orchestrator "$OUT_DIR_ABS/${PLUGIN_ARCHIVE_BASE}.zip"
+
+          (
+            cd "$OUT_DIR_ABS"
+            sha256sum \
+              "${FULL_NAME}.tar.gz" \
+              "${FULL_NAME}.zip" \
+              "${PLUGIN_ARCHIVE_BASE}.tar.gz" \
+              "${PLUGIN_ARCHIVE_BASE}.zip" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+  - name: build
+    description: Build release archives into DIST_DIR
+    actions:
+      - task: build-release
+
+  - name: build-nix
+    description: Build the default Nix flake package
+    actions:
+      - cmd: nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths path:.#default
+
+  - name: install-local
+    description: Validate the plugin and install local-ai-orchestrator into ~/.local/bin and ~/.gemini/config
+    actions:
+      - cmd: |
+          if command -v agy >/dev/null 2>&1; then
+            agy plugin validate --strict .
+          fi
+          ./scripts/install.sh
+
+  - name: clean
+    description: Remove release output directory
+    actions:
+      - cmd: rm -rf "${DIST_DIR}"

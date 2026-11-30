@@ -1,0 +1,58 @@
+{
+  "default_backend": "opencode",
+  "endpoints": {
+    "primary": {
+      "url": "http://127.0.0.1:8080",
+      "api": "llama-swap",
+      "prewarm_path": "/upstream/{model}/health",
+      "mutually_exclusive_models": true,
+      "description": "Local unified-memory workstation running llama-swap"
+    },
+    "gpu-node": {
+      "url": "http://192.0.2.50:8080",
+      "api": "llama-swap",
+      "prewarm_path": "/upstream/{model}/health",
+      "mutually_exclusive_models": false,
+      "description": "Secondary LAN GPU box woken on demand via UpSnap",
+      "wake": {
+        "type": "upsnap",
+        "env_file": "~/.config/local-ai-orchestrator/upsnap.env",
+        "device_ip": "192.0.2.50",
+        "timeout_seconds": 120,
+        "poll_interval_seconds": 3
+      }
+    }
+  },
+  "roles": {
+    "scout": {
+      "endpoint": "primary",
+      "model": "local-scout-model",
+      "mode": "read-only",
+      "max_concurrency": 2,
+      "context_window": 98304,
+      "max_tokens": 32768,
+      "default_effort": "medium",
+      "description": "Read-only cluster, log, and codebase diagnostic scout"
+    },
+    "parallel-worker": {
+      "endpoint": "primary",
+      "model": "local-parallel-model",
+      "mode": "edit",
+      "max_concurrency": 6,
+      "context_window": 65536,
+      "max_tokens": 32768,
+      "default_effort": "medium",
+      "description": "Multi-session parallel worker for disjoint code edits and tests"
+    },
+    "fast-worker": {
+      "endpoint": "gpu-node",
+      "model": "gpu-worker-model",
+      "mode": "edit",
+      "max_concurrency": 1,
+      "context_window": 32768,
+      "max_tokens": 16384,
+      "default_effort": "medium",
+      "description": "Fast single-stream code edit and test-loop worker"
+    }
+  }
+}

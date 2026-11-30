@@ -1,0 +1,1034 @@
+"""Shared endpoint probing, model pre-warming, and multi-backend worker execution."""
+
+from __future__ import annotations
+
+import asyncio
+import fnmatch
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+from local_ai_config import (
+    BACKENDS,
+    EFFORT_LEVELS,
+    EndpointConfig,
+    OrchestratorConfig,
+    RoleConfig,
+    default_pi_scout_skill_path,
+    default_sdk_venv_path,
+    http_get_json,
+    sanitize_output,
+)
+
+# Read-only allowlist and destructive denylist mirrored from agents/opencode/local-scout.md
+SCOUT_CMD_ALLOW_PATTERNS = (
+    "git status*",
+    "git log*",
+    "git diff*",
+    "git show*",
+    "ls *",
+    "ls",
+    "find *",
+    "rg *",
+    "grep *",
+    "cat *",
+    "head *",
+    "tail *",
+    "wc *",
+    "jq *",
+    "yq *",
+    "journalctl *",
+    "systemctl status *",
+    "systemctl is-active *",
+    "systemctl list-units*",
+    "docker ps*",
+    "docker logs *",
+    "docker inspect *",
+    "ip *",
+    "ss *",
+    "dig *",
+    "df *",
+    "df",
+    "free *",
+    "free",
+    "ps *",
+    "uptime*",
+    "uname *",
+    "curl -fsS *",
+    "kubectl get *",
+    "kubectl describe *",
+    "kubectl logs *",
+    "kubectl top *",
+    "kubectl events *",
+    "kubectl api-resources*",
+    "kubectl cluster-info*",
+    "kubectl config current-context*",
+    "kubectl config get-contexts*",
+    "kubectl version*",
+    "helm list*",
+    "helm status *",
+    "helm get *",
+    "talosctl get *",
+    "talosctl logs *",
+    "talosctl dmesg*",
+    "talosctl health*",
+    "talosctl service*",
+    "talosctl version*",
+    "ssh * journalctl *",
+    "ssh * systemctl status *",
+    "ssh * systemctl is-active *",
+    "ssh * kubectl get *",
+    "ssh * kubectl describe *",
+    "ssh * kubectl logs *",
+    "ssh * df *",
+    "ssh * free *",
+    "ssh * uptime*",
+    "ssh * uname *",
+    "ssh * ps *",
+    "ssh * ss *",
+    "ssh * ip *",
+    "ssh * ls *",
+    "ssh * cat *",
+    "ssh * tail *",
+    "ssh * head *",
+    "ssh * grep *",
+    "ssh * rg *",
+    "ssh * dmesg*",
+    "ssh * docker ps*",
+    "ssh * docker logs *",
+    "ssh * docker inspect *",
+)
+
+SCOUT_CMD_DENY_PATTERNS = (
+    "* rm *",
+    "rm *",
+    "*kubectl apply*",
+    "*kubectl delete*",
+    "*kubectl patch*",
+    "*kubectl edit*",
+    "*kubectl scale*",
+    "*kubectl rollout*",
+    "*kubectl exec*",
+    "*systemctl restart*",
+    "*systemctl stop*",
+    "*systemctl start*",
+    "*reboot*",
+    "*shutdown*",
+    "*sudo *",
+    "sudo *",
+    "*talosctl dashboard*",
+    "*sed -i*",
+    "*tee *",
+    "*chmod *",
+    "*chown *",
+    "*mv *",
+    "*cp *",
+    "*dd *",
+    "*mkfs*",
+    "*>*",
+)
+
+WORKER_CMD_DENY_PATTERNS = (
+    "git push*",
+    "*&&*git push*",
+    "*;*git push*",
+    "git commit*",
+    "*&&*git commit*",
+    "*;*git commit*",
+    "git tag*",
+    "*&&*git tag*",
+    "*;*git tag*",
+    "git reset --hard*",
+    "*git reset --hard*",
+    "sudo *",
+    "*sudo *",
+    "rm -rf /",
+    "rm -rf /*",
+    "*rm -rf /*",
+)
+
+
+def resolve_backend(
+    raw_backend: Any,
+    default: str,
+    fallback: str | None = None,
+) -> tuple[str | None, str | None]:
+    if raw_backend is None or raw_backend == "":
+        chosen = fallback if fallback is not None else default
+    elif isinstance(raw_backend, str):
+        chosen = raw_backend.strip().lower()
+    else:
+        return None, f"Invalid backend type: {type(raw_backend).__name__}"
+
+    if chosen not in BACKENDS:
+        return None, f"Invalid backend '{chosen}'; expected one of {BACKENDS}."
+    return chosen, None
+
+
+def sdk_availability() -> dict[str, Any]:
+    venv = str(default_sdk_venv_path())
+    try:
+        spec = importlib.util.find_spec("google.antigravity")
+    except ModuleNotFoundError:
+        spec = None
+    if spec is None:
+        return {
+            "available": False,
+            "module": None,
+            "venv": venv,
+            "hint": "Install google-antigravity via 'local-ai-sdk-install' or add it to PYTHONPATH.",
+        }
+    return {
+        "available": True,
+        "module": spec.origin,
+        "venv": venv,
+    }
+
+
+def backend_status_summary(default_backend: str) -> dict[str, Any]:
+    opencode_bin = shutil.which("opencode")
+    pi_bin = shutil.which("pi")
+    pi_skill = default_pi_scout_skill_path()
+    return {
+        "default_backend": default_backend,
+        "supported": list(BACKENDS),
+        "available": {
+            "opencode": {"available": bool(opencode_bin), "path": opencode_bin},
+            "pi": {
+                "available": bool(pi_bin),
+                "path": pi_bin,
+                "scout_skill": str(pi_skill) if pi_skill.is_file() else None,
+            },
+            "sdk": sdk_availability(),
+        },
+    }
+
+
+def probe_endpoint(
+    endpoint: EndpointConfig,
+    role_models: list[str],
+    timeout: float = 3.0,
+) -> dict[str, Any]:
+    headers = endpoint.auth_headers()
+    ok_models, _, models_payload, err_models = http_get_json(
+        f"{endpoint.openai_base_url}/models",
+        timeout=timeout,
+        headers=headers,
+    )
+
+    running: list[Any] = []
+    ok_running = False
+    err_running: str | None = None
+    if endpoint.api == "llama-swap":
+        ok_running, _, running_payload, err_running = http_get_json(
+            f"{endpoint.management_base_url}/running",
+            timeout=timeout,
+            headers=headers,
+        )
+        if ok_running and isinstance(running_payload, dict):
+            raw_running = running_payload.get("running", [])
+            if isinstance(raw_running, list):
+                running = raw_running
+
+    available_ids: list[str] = []
+    configured_models: dict[str, Any] = {}
+    if ok_models and isinstance(models_payload, dict):
+        for entry in models_payload.get("data", []):
+            if not isinstance(entry, dict):
+                continue
+            model_id = entry.get("id")
+            if isinstance(model_id, str):
+                available_ids.append(model_id)
+                if model_id in role_models:
+                    configured_models[model_id] = {
+                        "status": (entry.get("status") or {}).get("value", "available"),
+                        "meta": (entry.get("meta") or {}).get("llamaswap", {}),
+                    }
+
+    return {
+        "url": endpoint.url,
+        "api": endpoint.api,
+        "description": endpoint.description,
+        "mutually_exclusive_models": endpoint.mutually_exclusive_models,
+        "wake_configured": endpoint.wake is not None,
+        "wake_type": endpoint.wake.type if endpoint.wake else None,
+        "reachable": ok_models or ok_running,
+        "running": running,
+        "configured_models": configured_models,
+        "total_models": len(available_ids),
+        "error": None if (ok_models or ok_running) else (err_models or err_running),
+    }
+
+
+def _is_model_running_ready(endpoint: EndpointConfig, model_id: str, timeout: float = 3.0) -> bool:
+    if endpoint.api != "llama-swap":
+        return False
+    ok, _, payload, _ = http_get_json(
+        f"{endpoint.management_base_url}/running",
+        timeout=timeout,
+        headers=endpoint.auth_headers(),
+    )
+    if not ok or not isinstance(payload, dict):
+        return False
+    for entry in payload.get("running") or []:
+        if isinstance(entry, dict) and entry.get("model") == model_id and entry.get("state") == "ready":
+            return True
+    return False
+
+
+def prewarm_model(endpoint: EndpointConfig, model_id: str, timeout_seconds: int) -> tuple[bool, str]:
+    if not endpoint.prewarm_path:
+        return True, "skipped"
+    if _is_model_running_ready(endpoint, model_id):
+        return True, "ready"
+
+    encoded = urllib.parse.quote(model_id, safe="")
+    wait_timeout = max(10, min(timeout_seconds, 180))
+    path = endpoint.prewarm_path.replace("{model}", encoded)
+    if not path.startswith("/"):
+        path = "/" + path
+    url = f"{endpoint.management_base_url}{path}"
+
+    # For llama-swap endpoints, /upstream/{model}/health blocks until the model's
+    # configured checkEndpoint passes before forwarding /health (200 OK).
+    ok, status, payload, err = http_get_json(
+        url,
+        timeout=float(wait_timeout),
+        headers=endpoint.auth_headers(),
+    )
+    if ok or _is_model_running_ready(endpoint, model_id, timeout=5.0):
+        return True, "ready"
+    detail = err or f"status={status} payload={payload}"
+    return False, f"Failed to pre-warm model '{model_id}' on endpoint '{endpoint.name}' ({url}): {detail}"
+
+
+def resolve_cwd(raw_cwd: Any) -> tuple[Path | None, str | None]:
+    if raw_cwd is None or raw_cwd == "":
+        return Path.cwd().resolve(), None
+    if not isinstance(raw_cwd, str):
+        return None, f"Invalid cwd type: {type(raw_cwd).__name__}"
+    candidate = Path(raw_cwd).expanduser()
+    if not candidate.is_dir():
+        return None, f"Working directory does not exist: {candidate}"
+    return candidate.resolve(), None
+
+
+def format_worker_prompt(prompt: str, is_scout: bool) -> str:
+    if is_scout:
+        footer = (
+            "Return ONLY three concise Markdown sections: "
+            "## Findings, ## Commands Run, ## Blockers. Keep reasoning concise."
+        )
+    else:
+        footer = (
+            "Return ONLY three concise Markdown sections: "
+            "## Changes, ## Commands Run, ## Blockers."
+        )
+    return f"{prompt.strip()}\n\n{footer}"
+
+
+def _clean_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["NO_COLOR"] = "1"
+    env["CLICOLOR"] = "0"
+    return env
+
+
+def build_opencode_provider_overlay(role: RoleConfig, endpoint: EndpointConfig) -> dict[str, Any]:
+    model_entry: dict[str, Any] = {
+        "name": f"{role.model} ({endpoint.name})",
+        "tool_call": True,
+        "temperature": False,
+        "reasoning": role.reasoning,
+        "interleaved": {"field": "reasoning_content"},
+        "modalities": {"input": ["text"], "output": ["text"]},
+        "limit": {"context": role.context_window, "output": role.max_tokens},
+    }
+    if role.reasoning:
+        model_entry["variants"] = {
+            "low": {"reasoningEffort": "low"},
+            "medium": {"reasoningEffort": "medium"},
+            "high": {"reasoningEffort": "high"},
+        }
+    return {
+        "small_model": role.model_spec,
+        "provider": {
+            role.provider: {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": endpoint.description or endpoint.name,
+                "options": {
+                    "baseURL": endpoint.openai_base_url,
+                    "apiKey": endpoint.resolved_api_key(),
+                    "timeout": 1800000,
+                },
+                "models": {role.model: model_entry},
+            }
+        },
+    }
+
+
+def _deep_merge_dicts(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, val in overlay.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_dicts(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
+def run_opencode(
+    role: RoleConfig,
+    endpoint: EndpointConfig,
+    prompt: str,
+    cwd: Path,
+    effort: str,
+    timeout_seconds: int,
+    max_output_chars: int = 12000,
+) -> dict[str, Any]:
+    if effort not in EFFORT_LEVELS:
+        return {
+            "ok": False,
+            "exit_code": 2,
+            "duration_s": 0.0,
+            "output": f"Invalid reasoning_effort '{effort}'; expected one of {EFFORT_LEVELS}.",
+        }
+    if not shutil.which("opencode"):
+        return {
+            "ok": False,
+            "exit_code": 127,
+            "duration_s": 0.0,
+            "output": "OpenCode CLI ('opencode') was not found in PATH.",
+        }
+
+    env = _clean_subprocess_env()
+    existing_cfg: dict[str, Any] = {}
+    raw_existing = env.get("OPENCODE_CONFIG_CONTENT", "").strip()
+    if raw_existing:
+        try:
+            parsed = json.loads(raw_existing)
+            if isinstance(parsed, dict):
+                existing_cfg = parsed
+        except json.JSONDecodeError:
+            pass
+
+    overlay = build_opencode_provider_overlay(role, endpoint)
+    merged_cfg = _deep_merge_dicts(existing_cfg, overlay)
+    env["OPENCODE_CONFIG_CONTENT"] = json.dumps(merged_cfg, separators=(",", ":"))
+
+    cmd = [
+        "opencode",
+        "run",
+        "--agent",
+        role.opencode_agent,
+        "-m",
+        role.model_spec,
+        "--title",
+        role.name,
+        "--dir",
+        str(cwd),
+    ]
+    if role.reasoning:
+        cmd.extend(["--variant", effort])
+    cmd.extend(["--", format_worker_prompt(prompt, is_scout=role.is_scout)])
+
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            env=env,
+            check=False,
+        )
+        duration = round(time.monotonic() - started, 2)
+        stdout = sanitize_output(proc.stdout, max_output_chars)
+        stderr = sanitize_output(proc.stderr, max_chars=4000)
+
+        if proc.returncode == 0:
+            body = stdout or stderr or "(no output)"
+            return {"ok": True, "exit_code": 0, "duration_s": duration, "output": body}
+
+        combined = "\n\n".join(part for part in (stdout, f"stderr:\n{stderr}" if stderr else "") if part)
+        return {
+            "ok": False,
+            "exit_code": proc.returncode,
+            "duration_s": duration,
+            "output": sanitize_output(combined or f"opencode exited with status {proc.returncode}", max_output_chars),
+        }
+    except subprocess.TimeoutExpired:
+        duration = round(time.monotonic() - started, 2)
+        return {
+            "ok": False,
+            "exit_code": 124,
+            "duration_s": duration,
+            "output": f"Timed out after {timeout_seconds}s running role '{role.name}' on opencode.",
+        }
+    except Exception as exc:  # noqa: BLE001
+        duration = round(time.monotonic() - started, 2)
+        return {
+            "ok": False,
+            "exit_code": 1,
+            "duration_s": duration,
+            "output": f"Failed to execute opencode: {exc}",
+        }
+
+
+def _pi_models_has_target(agent_dir: Path, provider: str, model_id: str, expected_base_url: str) -> bool:
+    models_file = agent_dir / "models.json"
+    if not models_file.is_file():
+        return False
+    try:
+        data = json.loads(models_file.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return False
+    prov = (data.get("providers") or {}).get(provider)
+    if not isinstance(prov, dict):
+        return False
+    if str(prov.get("baseUrl", "")).rstrip("/") != expected_base_url.rstrip("/"):
+        return False
+    for entry in prov.get("models") or []:
+        if isinstance(entry, dict) and entry.get("id") == model_id:
+            return True
+    return False
+
+
+def _build_ephemeral_pi_models(role: RoleConfig, endpoint: EndpointConfig) -> dict[str, Any]:
+    return {
+        "providers": {
+            role.provider: {
+                "baseUrl": endpoint.openai_base_url,
+                "api": "openai-completions",
+                "apiKey": endpoint.resolved_api_key(),
+                "models": [
+                    {
+                        "id": role.model,
+                        "name": f"{role.model} ({role.provider})",
+                        "reasoning": role.reasoning,
+                        "input": ["text"],
+                        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                        "contextWindow": role.context_window,
+                        "maxTokens": role.max_tokens,
+                    }
+                ],
+            }
+        }
+    }
+
+
+def run_pi(
+    role: RoleConfig,
+    endpoint: EndpointConfig,
+    prompt: str,
+    cwd: Path,
+    effort: str,
+    timeout_seconds: int,
+    max_output_chars: int = 12000,
+) -> dict[str, Any]:
+    if effort not in EFFORT_LEVELS:
+        return {
+            "ok": False,
+            "exit_code": 2,
+            "duration_s": 0.0,
+            "output": f"Invalid reasoning_effort '{effort}'; expected one of {EFFORT_LEVELS}.",
+        }
+    if not shutil.which("pi"):
+        return {
+            "ok": False,
+            "exit_code": 127,
+            "duration_s": 0.0,
+            "output": "Pi CLI ('pi') was not found in PATH.",
+        }
+
+    env = _clean_subprocess_env()
+    default_agent_dir = Path(
+        env.get("PI_CODING_AGENT_DIR", str(Path.home() / ".pi" / "agent"))
+    ).expanduser()
+
+    tmp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
+    started = time.monotonic()
+    try:
+        if not _pi_models_has_target(default_agent_dir, role.provider, role.model, endpoint.openai_base_url):
+            tmp_dir_obj = tempfile.TemporaryDirectory(prefix="local-ai-pi-")
+            tmp_agent_dir = Path(tmp_dir_obj.name)
+            (tmp_agent_dir / "models.json").write_text(
+                json.dumps(_build_ephemeral_pi_models(role, endpoint), indent=2),
+                encoding="utf-8",
+            )
+            env["PI_CODING_AGENT_DIR"] = str(tmp_agent_dir)
+
+        tools_arg = "read,grep,find,ls" if role.is_scout else "read,grep,find,ls,edit,write,bash"
+        cmd = [
+            "pi",
+            "-p",
+            "--no-session",
+            "--mode",
+            "text",
+            "--no-mcp",
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-themes",
+            "--offline",
+            "--provider",
+            role.provider,
+            "--model",
+            role.model,
+            "--thinking",
+            effort,
+            "--tools",
+            tools_arg,
+            "--append-system-prompt",
+            role.system_instructions,
+        ]
+        pi_scout_skill = default_pi_scout_skill_path()
+        if role.is_scout and pi_scout_skill.is_file():
+            cmd.extend(["--skill", str(pi_scout_skill)])
+        cmd.extend(["--", format_worker_prompt(prompt, is_scout=role.is_scout)])
+
+        started = time.monotonic()
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            env=env,
+            check=False,
+        )
+        duration = round(time.monotonic() - started, 2)
+        stdout = sanitize_output(proc.stdout, max_output_chars)
+        stderr = sanitize_output(proc.stderr, max_chars=4000)
+
+        if proc.returncode == 0:
+            body = stdout or stderr or "(no output)"
+            return {"ok": True, "exit_code": 0, "duration_s": duration, "output": body}
+
+        combined = "\n\n".join(part for part in (stdout, f"stderr:\n{stderr}" if stderr else "") if part)
+        return {
+            "ok": False,
+            "exit_code": proc.returncode,
+            "duration_s": duration,
+            "output": sanitize_output(combined or f"pi exited with status {proc.returncode}", max_output_chars),
+        }
+    except subprocess.TimeoutExpired:
+        duration = round(time.monotonic() - started, 2)
+        return {
+            "ok": False,
+            "exit_code": 124,
+            "duration_s": duration,
+            "output": f"Timed out after {timeout_seconds}s running role '{role.name}' on pi.",
+        }
+    except Exception as exc:  # noqa: BLE001
+        duration = round(time.monotonic() - started, 2)
+        return {
+            "ok": False,
+            "exit_code": 1,
+            "duration_s": duration,
+            "output": f"Failed to execute pi: {exc}",
+        }
+    finally:
+        if tmp_dir_obj is not None:
+            tmp_dir_obj.cleanup()
+
+
+def _resolve_tool_path(root: Path, raw_path: str) -> Path:
+    if not raw_path or raw_path == ".":
+        return root
+    candidate = Path(raw_path).expanduser()
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    return candidate.resolve()
+
+
+def _is_within_root(root: Path, resolved: Path) -> bool:
+    return resolved == root or root in resolved.parents
+
+
+def validate_scout_command(command: str) -> str | None:
+    stripped = command.strip()
+    if not stripped:
+        return "Empty command is not allowed."
+    for pat in SCOUT_CMD_DENY_PATTERNS:
+        if fnmatch.fnmatch(stripped, pat):
+            return f"Blocked by read-only scout deny policy ({pat!r})."
+    segments = [seg.strip() for seg in re.split(r"\s*(?:\|\||&&|;|\|)\s*", stripped) if seg.strip()]
+    if not segments:
+        return "Empty command is not allowed."
+    for seg in segments:
+        for pat in SCOUT_CMD_DENY_PATTERNS:
+            if fnmatch.fnmatch(seg, pat):
+                return f"Blocked segment {seg!r} by read-only scout deny policy ({pat!r})."
+        if not any(fnmatch.fnmatch(seg, pat) for pat in SCOUT_CMD_ALLOW_PATTERNS):
+            return f"Command segment {seg!r} is not in the read-only scout allowlist."
+    return None
+
+
+def validate_worker_command(command: str) -> str | None:
+    stripped = command.strip()
+    if not stripped:
+        return "Empty command is not allowed."
+    for pat in WORKER_CMD_DENY_PATTERNS:
+        if fnmatch.fnmatch(stripped, pat):
+            return f"Blocked by worker safety policy ({pat!r})."
+    return None
+
+
+def _build_sdk_tools(root: Path, is_scout: bool) -> list[Any]:
+    """Build thread-safe tools that resolve all paths/commands explicitly against ``root``."""
+
+    def read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
+        """Read UTF-8 text lines from a file resolved relative to the task working directory."""
+        target = _resolve_tool_path(root, path)
+        if not target.is_file():
+            return f"Error: file not found: {target}"
+        start = max(1, int(start_line))
+        end = max(start, min(int(end_line), start + 399))
+        try:
+            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception as exc:  # noqa: BLE001
+            return f"Error reading {target}: {exc}"
+        total = len(lines)
+        chunk = [f"{idx}: {lines[idx - 1]}" for idx in range(start, min(end, total) + 1)]
+        header = f"File: {target} (showing lines {start}-{min(end, total)} of {total})"
+        return sanitize_output(header + "\n" + "\n".join(chunk), max_chars=24000)
+
+    def list_directory(path: str = ".", max_entries: int = 200) -> str:
+        """List directory entries resolved relative to the task working directory."""
+        target = _resolve_tool_path(root, path)
+        if not target.is_dir():
+            return f"Error: directory not found: {target}"
+        limit = max(1, min(int(max_entries), 500))
+        try:
+            entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name))
+        except Exception as exc:  # noqa: BLE001
+            return f"Error listing {target}: {exc}"
+        rendered = [f"{e.name}/" if e.is_dir() else e.name for e in entries[:limit]]
+        suffix = f"\n... ({len(entries) - limit} more entries)" if len(entries) > limit else ""
+        return f"Directory: {target}\n" + "\n".join(rendered) + suffix
+
+    def search_files(pattern: str, path: str = ".", glob: str = "", max_matches: int = 100) -> str:
+        """Search file contents using regex, resolved relative to the task working directory."""
+        target = _resolve_tool_path(root, path)
+        if not target.exists():
+            return f"Error: path not found: {target}"
+        limit = max(1, min(int(max_matches), 300))
+        rg_bin = shutil.which("rg")
+        if rg_bin:
+            cmd = [rg_bin, "--line-number", "--no-heading", "--color", "never"]
+            if glob:
+                cmd.extend(["--glob", glob])
+            cmd.extend(["-e", pattern, str(target)])
+            proc = subprocess.run(
+                cmd,
+                cwd=str(root),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=_clean_subprocess_env(),
+                check=False,
+            )
+            if proc.returncode in (0, 1):
+                lines = proc.stdout.splitlines()
+                if not lines:
+                    return f"No matches for {pattern!r} in {target}."
+                out = "\n".join(lines[:limit])
+                if len(lines) > limit:
+                    out += f"\n... ({len(lines) - limit} more matches)"
+                return sanitize_output(out, max_chars=24000)
+            return f"Search error (exit {proc.returncode}): {sanitize_output(proc.stderr, 2000)}"
+
+        try:
+            regex = re.compile(pattern)
+        except re.error as exc:
+            return f"Invalid regex {pattern!r}: {exc}"
+        matches: list[str] = []
+        files = [target] if target.is_file() else sorted(p for p in target.rglob("*") if p.is_file())
+        for file_path in files:
+            if ".git" in file_path.parts:
+                continue
+            if glob and not fnmatch.fnmatch(file_path.name, glob):
+                continue
+            try:
+                for lineno, line in enumerate(
+                    file_path.read_text(encoding="utf-8", errors="replace").splitlines(),
+                    start=1,
+                ):
+                    if regex.search(line):
+                        matches.append(f"{file_path}:{lineno}:{line}")
+                        if len(matches) >= limit:
+                            return sanitize_output("\n".join(matches), max_chars=24000)
+            except OSError:
+                continue
+        return sanitize_output("\n".join(matches), max_chars=24000) if matches else f"No matches for {pattern!r}."
+
+    def run_readonly_command(command: str, timeout_seconds: int = 60) -> str:
+        """Execute an allowlisted read-only diagnostic shell command in the task working directory."""
+        violation = validate_scout_command(command)
+        if violation:
+            return f"Denied: {violation}"
+        timeout = max(5, min(int(timeout_seconds), 120))
+        try:
+            proc = subprocess.run(
+                ["bash", "-lc", command],
+                cwd=str(root),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=_clean_subprocess_env(),
+                check=False,
+            )
+            out = "\n".join(
+                part
+                for part in (
+                    sanitize_output(proc.stdout, 16000),
+                    f"stderr:\n{sanitize_output(proc.stderr, 4000)}" if proc.stderr.strip() else "",
+                )
+                if part
+            )
+            return f"exit_code={proc.returncode}\n{out or '(no output)'}"
+        except subprocess.TimeoutExpired:
+            return f"Error: command timed out after {timeout}s."
+        except Exception as exc:  # noqa: BLE001
+            return f"Error executing command: {exc}"
+
+    if is_scout:
+        return [read_file, list_directory, search_files, run_readonly_command]
+
+    def write_file(path: str, content: str) -> str:
+        """Create or overwrite a UTF-8 file inside the task working directory."""
+        target = _resolve_tool_path(root, path)
+        if not _is_within_root(root, target):
+            return f"Denied: refusing to write outside working directory {root}: {target}"
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            return f"Wrote {len(content)} chars to {target}."
+        except Exception as exc:  # noqa: BLE001
+            return f"Error writing {target}: {exc}"
+
+    def edit_file(path: str, target_text: str, replacement_text: str) -> str:
+        """Replace exact text inside a UTF-8 file within the task working directory."""
+        target = _resolve_tool_path(root, path)
+        if not _is_within_root(root, target):
+            return f"Denied: refusing to edit outside working directory {root}: {target}"
+        if not target.is_file():
+            return f"Error: file not found: {target}"
+        if not target_text:
+            return "Error: target_text must not be empty."
+        try:
+            original = target.read_text(encoding="utf-8")
+            count = original.count(target_text)
+            if count == 0:
+                return f"Error: target_text not found in {target}."
+            updated = original.replace(target_text, replacement_text)
+            target.write_text(updated, encoding="utf-8")
+            return f"Replaced {count} occurrence(s) in {target}."
+        except Exception as exc:  # noqa: BLE001
+            return f"Error editing {target}: {exc}"
+
+    def run_command(command: str, timeout_seconds: int = 120) -> str:
+        """Run a build, test, or inspection shell command in the task working directory."""
+        violation = validate_worker_command(command)
+        if violation:
+            return f"Denied: {violation}"
+        timeout = max(5, min(int(timeout_seconds), 300))
+        try:
+            proc = subprocess.run(
+                ["bash", "-lc", command],
+                cwd=str(root),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=_clean_subprocess_env(),
+                check=False,
+            )
+            out = "\n".join(
+                part
+                for part in (
+                    sanitize_output(proc.stdout, 16000),
+                    f"stderr:\n{sanitize_output(proc.stderr, 4000)}" if proc.stderr.strip() else "",
+                )
+                if part
+            )
+            return f"exit_code={proc.returncode}\n{out or '(no output)'}"
+        except subprocess.TimeoutExpired:
+            return f"Error: command timed out after {timeout}s."
+        except Exception as exc:  # noqa: BLE001
+            return f"Error executing command: {exc}"
+
+    return [read_file, list_directory, search_files, write_file, edit_file, run_command]
+
+
+def run_sdk(
+    role: RoleConfig,
+    endpoint: EndpointConfig,
+    prompt: str,
+    cwd: Path,
+    effort: str,
+    timeout_seconds: int,
+    max_output_chars: int = 12000,
+) -> dict[str, Any]:
+    if effort not in EFFORT_LEVELS:
+        return {
+            "ok": False,
+            "exit_code": 2,
+            "duration_s": 0.0,
+            "output": f"Invalid reasoning_effort '{effort}'; expected one of {EFFORT_LEVELS}.",
+        }
+
+    try:
+        from google.antigravity import (
+            Agent,
+            AgentBehavior,
+            CapabilitiesConfig,
+            CompactionConfig,
+            LocalOpenAIAgentConfig,
+        )
+        from google.antigravity.hooks import policy
+        from google.antigravity.types import BudgetConfig
+    except ImportError as exc:
+        return {
+            "ok": False,
+            "exit_code": 127,
+            "duration_s": 0.0,
+            "output": (
+                f"google.antigravity Python SDK is not available ({exc}). "
+                "Run 'local-ai-sdk-install' or add the SDK environment to PYTHONPATH."
+            ),
+        }
+
+    root = cwd.resolve()
+    tools = _build_sdk_tools(root, is_scout=role.is_scout)
+    system_instructions = (
+        f"{role.system_instructions}\n\n"
+        f"Working directory: {root}\n"
+        f"Reasoning effort target: {effort}\n"
+        "All relative paths passed to tools resolve against the working directory above."
+    )
+    formatted_prompt = format_worker_prompt(prompt, is_scout=role.is_scout)
+
+    save_dir = tempfile.mkdtemp(prefix="local-ai-sdk-")
+    started = time.monotonic()
+
+    async def _execute() -> str:
+        config_kwargs: dict[str, Any] = {
+            "model": role.model,
+            "base_url": endpoint.openai_base_url,
+            "system_instructions": system_instructions,
+            "capabilities": CapabilitiesConfig(
+                enabled_tools=[],
+                enable_subagents=False,
+                agent_behavior=AgentBehavior.MINIMAL,
+            ),
+            "tools": tools,
+            "policies": [policy.allow_all()],
+            "workspaces": [str(root)],
+            "save_dir": save_dir,
+            "compaction_config": CompactionConfig(token_threshold=role.compaction_threshold),
+            "budget_config": BudgetConfig(max_model_calls=role.max_steps),
+            "env": {"NO_COLOR": "1", "CLICOLOR": "0"},
+        }
+        api_key = endpoint.resolved_api_key()
+        if api_key and api_key != "local":
+            config_kwargs["api_key"] = api_key
+        config = LocalOpenAIAgentConfig(**config_kwargs)
+        async with Agent(config) as sdk_agent:
+            response = await sdk_agent.chat(formatted_prompt)
+            return await response.text()
+
+    try:
+        raw_text = asyncio.run(asyncio.wait_for(_execute(), timeout=float(timeout_seconds)))
+        duration = round(time.monotonic() - started, 2)
+        output = sanitize_output(raw_text or "(no output)", max_output_chars)
+        return {"ok": True, "exit_code": 0, "duration_s": duration, "output": output}
+    except asyncio.TimeoutError:
+        duration = round(time.monotonic() - started, 2)
+        return {
+            "ok": False,
+            "exit_code": 124,
+            "duration_s": duration,
+            "output": f"Timed out after {timeout_seconds}s running role '{role.name}' on sdk.",
+        }
+    except Exception as exc:  # noqa: BLE001
+        duration = round(time.monotonic() - started, 2)
+        return {
+            "ok": False,
+            "exit_code": 1,
+            "duration_s": duration,
+            "output": sanitize_output(f"SDK runner failed for '{role.name}': {exc}", max_output_chars),
+        }
+    finally:
+        shutil.rmtree(save_dir, ignore_errors=True)
+
+
+def run_worker_backend(
+    backend: str,
+    role: RoleConfig,
+    endpoint: EndpointConfig,
+    prompt: str,
+    cwd: Path,
+    effort: str,
+    timeout_seconds: int,
+    max_output_chars: int = 12000,
+) -> dict[str, Any]:
+    if backend == "opencode":
+        return run_opencode(role, endpoint, prompt, cwd, effort, timeout_seconds, max_output_chars)
+    if backend == "pi":
+        return run_pi(role, endpoint, prompt, cwd, effort, timeout_seconds, max_output_chars)
+    if backend == "sdk":
+        return run_sdk(role, endpoint, prompt, cwd, effort, timeout_seconds, max_output_chars)
+    return {
+        "ok": False,
+        "exit_code": 2,
+        "duration_s": 0.0,
+        "output": f"Unsupported backend: {backend!r}",
+    }
+
+
+def build_status_report(cfg: OrchestratorConfig) -> dict[str, Any]:
+    roles_by_endpoint: dict[str, list[str]] = {}
+    for role in cfg.roles.values():
+        roles_by_endpoint.setdefault(role.endpoint, []).append(role.model)
+
+    endpoints_report = {
+        ep_name: probe_endpoint(ep, sorted(set(roles_by_endpoint.get(ep_name, []))))
+        for ep_name, ep in cfg.endpoints.items()
+    }
+    roles_report = {
+        role_name: {
+            "endpoint": role.endpoint,
+            "provider": role.provider,
+            "model": role.model,
+            "mode": role.mode,
+            "max_concurrency": role.max_concurrency,
+            "context_window": role.context_window,
+            "max_tokens": role.max_tokens,
+            "default_effort": role.default_effort,
+            "opencode_agent": role.opencode_agent,
+            "description": role.description,
+        }
+        for role_name, role in cfg.roles.items()
+    }
+    return {
+        "config_path": str(cfg.config_path),
+        "config_loaded": cfg.exists and cfg.load_error is None,
+        "config_error": cfg.load_error,
+        "backends": backend_status_summary(cfg.default_backend),
+        "endpoints": endpoints_report,
+        "roles": roles_report,
+    }

@@ -1,0 +1,33 @@
+{
+  "default_backend": "opencode",
+  "endpoints": {
+    "local": {
+      "url": "http://127.0.0.1:11434",
+      "api": "openai",
+      "mutually_exclusive_models": true,
+      "description": "Local OpenAI-compatible inference server (Ollama, vLLM, LM Studio, or llama.cpp)"
+    }
+  },
+  "roles": {
+    "scout": {
+      "endpoint": "local",
+      "model": "qwen3-coder:latest",
+      "mode": "read-only",
+      "max_concurrency": 2,
+      "context_window": 65536,
+      "max_tokens": 16384,
+      "default_effort": "medium",
+      "description": "Read-only diagnostic and codebase scout"
+    },
+    "worker": {
+      "endpoint": "local",
+      "model": "qwen3-coder:latest",
+      "mode": "edit",
+      "max_concurrency": 2,
+      "context_window": 65536,
+      "max_tokens": 16384,
+      "default_effort": "medium",
+      "description": "Bounded edit and verification worker"
+    }
+  }
+}

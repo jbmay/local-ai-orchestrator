@@ -1,0 +1,6 @@
+{
+  "name": "local-ai-orchestrator",
+  "version": "0.1.0",
+  "description": "Hardware-agnostic MCP tools, agent guardrails, and skills for orchestrating local/LAN AI workers across OpenCode, Pi, and the Antigravity SDK.",
+  "author": "jbmay"
+}

@@ -1,0 +1,20 @@
+#!/usr/bin/env sh
+set -eu
+
+resolve_script_dir() {
+  target="$1"
+  while [ -L "$target" ]; do
+    link=$(readlink "$target")
+    case "$link" in
+      /*) target="$link" ;;
+      *) target="$(dirname "$target")/$link" ;;
+    esac
+  done
+  cd "$(dirname "$target")" && pwd
+}
+
+BIN_DIR=$(resolve_script_dir "$0")
+REPO_ROOT=$(cd "$BIN_DIR/.." && pwd)
+
+export PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 "$REPO_ROOT/src/local_ai_wake.py" "$@"

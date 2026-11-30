@@ -1,0 +1,71 @@
+name: Publish Release
+
+on:
+  workflow_call:
+    inputs:
+      tag_name:
+        description: Git tag created for the release (e.g. v0.1.0)
+        required: true
+        type: string
+      version:
+        description: Semantic version without leading v (e.g. 0.1.0)
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: Existing release tag to package and publish (e.g. v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish-artifacts:
+    name: Package & Upload Release Bundles
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag_name }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag_name }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Package release bundles & checksums
+        run: |
+          STAGING_DIR="$(mktemp -d)"
+          trap 'rm -rf "$STAGING_DIR"' EXIT
+          rm -rf dist
+          mkdir -p dist
+          FULL_NAME="local-ai-orchestrator-${TAG}"
+          FULL_STAGE="${STAGING_DIR}/full/${FULL_NAME}"
+          mkdir -p "${FULL_STAGE}/bin" "${FULL_STAGE}/src" "${FULL_STAGE}/scripts"
+          cp -a bin/local-ai-mcp bin/local-ai-wake bin/local-ai-worker bin/local-ai-sdk-install "${FULL_STAGE}/bin/"
+          chmod 755 "${FULL_STAGE}/bin/"*
+          cp -a src/*.py "${FULL_STAGE}/src/"
+          cp -a plugin.json rules skills agents examples LICENSE README.md version.txt "${FULL_STAGE}/"
+          if [ -f CHANGELOG.md ]; then
+            cp -a CHANGELOG.md "${FULL_STAGE}/"
+          fi
+          cp -a scripts/install.sh "${FULL_STAGE}/scripts/install.sh"
+          chmod 755 "${FULL_STAGE}/scripts/install.sh"
+          tar -czf "dist/${FULL_NAME}.tar.gz" -C "${STAGING_DIR}/full" "${FULL_NAME}"
+          (cd "${STAGING_DIR}/full" && zip -qr "${GITHUB_WORKSPACE}/dist/${FULL_NAME}.zip" "${FULL_NAME}")
+          PLUGIN_STAGE="${STAGING_DIR}/plugin/local-ai-orchestrator"
+          mkdir -p "${PLUGIN_STAGE}"
+          cp -a plugin.json rules skills LICENSE "${PLUGIN_STAGE}/"
+          tar -czf "dist/local-ai-orchestrator-plugin-${TAG}.tar.gz" -C "${STAGING_DIR}/plugin" local-ai-orchestrator
+          (cd "${STAGING_DIR}/plugin" && zip -qr "${GITHUB_WORKSPACE}/dist/local-ai-orchestrator-plugin-${TAG}.zip" local-ai-orchestrator)
+          (cd dist && sha256sum * > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+
+      - name: Upload release assets
+        run: gh release upload "${TAG}" dist/* --clobber

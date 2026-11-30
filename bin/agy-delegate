@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "${AGY_DELEGATE_WORKER:-}" = "1" ]; then
+  echo 'Nested agy delegation is disabled; complete the delegated task directly.' >&2
+  exit 2
+fi
+
+usage() {
+  echo 'usage: agy-delegate [--model GEMINI_SLUG] [--mode plan|accept-edits] [--file FILE] [--json] [-- PROMPT]' >&2
+  echo '       agy-delegate --list-models' >&2
+}
+
+model="${AGY_DELEGATE_MODEL:-gemini-4-neon-high}"
+mode=plan
+prompt_file=
+json=false
+list_models=false
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --model) model="${2:?--model requires a value}"; shift 2 ;;
+    --mode) mode="${2:?--mode requires a value}"; shift 2 ;;
+    --file) prompt_file="${2:?--file requires a value}"; shift 2 ;;
+    --json) json=true; shift ;;
+    --list-models) list_models=true; shift ;;
+    --help|-h) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) usage; exit 2 ;;
+    *) break ;;
+  esac
+done
+
+require_bin() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "Required binary '$1' was not found on PATH." >&2
+    exit 127
+  fi
+}
+
+if [ "$list_models" = true ]; then
+  require_bin agy
+  exec agy models
+fi
+
+if [[ "$model" != gemini-* ]]; then
+  echo 'Choose a Gemini model slug from agy-delegate --list-models.' >&2
+  exit 2
+fi
+
+if [ "$mode" != plan ] && [ "$mode" != accept-edits ]; then
+  usage
+  exit 2
+fi
+
+if [ -n "$prompt_file" ]; then
+  if [ "$#" -gt 0 ]; then
+    echo 'Use either --file or a prompt argument, not both.' >&2
+    exit 2
+  fi
+  prompt=$(< "$prompt_file")
+elif [ "$#" -gt 0 ]; then
+  if [ "$#" -ne 1 ]; then
+    echo 'Pass the prompt as one quoted argument, or use --file/stdin.' >&2
+    exit 2
+  fi
+  prompt="$1"
+elif [ ! -t 0 ]; then
+  prompt=$(cat)
+else
+  usage
+  exit 2
+fi
+
+if [ -z "$prompt" ]; then
+  echo 'The delegated prompt is empty.' >&2
+  exit 2
+fi
+
+require_bin agy
+require_bin jq
+
+# agy owns authentication, permissions and its own conversation. Never
+# expose its credentials as a Pi/OpenCode provider or an API proxy.
+task=$'Complete only the delegated task below. Follow repository AGENTS.md instructions. Do not commit, tag, or push. Report unavailable tools or missing context instead of claiming completion.\n\n'
+if [ "$mode" = plan ]; then
+  task+=$'Analysis/review only: do not modify project files or run mutating commands. Return findings or a recommendation rather than implementing it.\n\n'
+fi
+task+="$prompt"
+
+umask 077
+result=$(mktemp -t agy-delegate.XXXXXX)
+trap 'rm -f "$result"' EXIT
+
+if AGY_DELEGATE_WORKER=1 agy --model "$model" --mode "$mode" \
+  --print-timeout "${AGY_DELEGATE_TIMEOUT:-10m}" \
+  --output-format json --print "$task" > "$result"; then
+  status=0
+else
+  status=$?
+fi
+
+if [ "$status" -ne 0 ]; then
+  # Authentication and permission diagnostics remain on agy's stderr.
+  cat "$result" >&2
+  exit "$status"
+fi
+
+if ! jq -e '.status == "SUCCESS"' "$result" >/dev/null; then
+  echo 'agy did not complete the delegated task successfully:' >&2
+  cat "$result" >&2
+  exit 1
+fi
+
+if [ "$json" = true ]; then
+  cat "$result"
+else
+  jq -r '.response // empty' "$result"
+fi

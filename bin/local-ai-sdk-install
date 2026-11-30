@@ -1,0 +1,19 @@
+#!/usr/bin/env sh
+set -eu
+
+venv="${LOCAL_AI_SDK_VENV:-${XDG_DATA_HOME:-$HOME/.local/share}/local-ai-orchestrator/sdk-venv}"
+mkdir -p "$(dirname "$venv")"
+
+if command -v uv >/dev/null 2>&1; then
+  if [ ! -x "$venv/bin/python" ]; then
+    uv venv --python "${LOCAL_AI_PYTHON:-python3}" "$venv"
+  fi
+  uv pip install --python "$venv/bin/python" --upgrade google-antigravity
+else
+  if [ ! -x "$venv/bin/python" ]; then
+    "${LOCAL_AI_PYTHON:-python3}" -m venv "$venv"
+  fi
+  "$venv/bin/pip" install --upgrade google-antigravity
+fi
+
+echo "Installed google-antigravity SDK into $venv"
