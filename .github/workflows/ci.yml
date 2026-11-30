@@ -52,7 +52,7 @@ jobs:
 
       - name: Check shell script syntax
         run: |
-          bash -n scripts/install.sh
+          bash -n scripts/install.sh bin/agy-delegate
           sh -n bin/local-ai-mcp bin/local-ai-wake bin/local-ai-worker bin/local-ai-sdk-install
 
       - name: Build release archives and verify checksums
@@ -65,10 +65,10 @@ jobs:
           FULL_NAME="local-ai-orchestrator-${TAG}"
           FULL_STAGE="${STAGING_DIR}/full/${FULL_NAME}"
           mkdir -p "${FULL_STAGE}/bin" "${FULL_STAGE}/src" "${FULL_STAGE}/scripts"
-          cp -a bin/local-ai-mcp bin/local-ai-wake bin/local-ai-worker bin/local-ai-sdk-install "${FULL_STAGE}/bin/"
+          cp -a bin/* "${FULL_STAGE}/bin/"
           chmod 755 "${FULL_STAGE}/bin/"*
           cp -a src/*.py "${FULL_STAGE}/src/"
-          cp -a plugin.json rules skills agents examples LICENSE README.md version.txt "${FULL_STAGE}/"
+          cp -a plugin.json rules skills prompts agents examples LICENSE README.md version.txt "${FULL_STAGE}/"
           if [ -f CHANGELOG.md ]; then
             cp -a CHANGELOG.md "${FULL_STAGE}/"
           fi
@@ -101,6 +101,10 @@ jobs:
           test -f "$GEMINI_CONFIG_DIR/plugins/local-ai-orchestrator/plugin.json"
           test -f "$GEMINI_CONFIG_DIR/plugins/local-ai-orchestrator/rules/AGENTS.md"
           test -f "$GEMINI_CONFIG_DIR/plugins/local-ai-orchestrator/skills/local-ai-orchestrator/SKILL.md"
+          test -x "$LOCAL_AI_BIN_DIR/agy-delegate"
+          test -f "$HOME/.agents/skills/agy-delegate/SKILL.md"
+          test -f "$HOME/.pi/agent/prompts/agy.md"
+          test -f "$XDG_CONFIG_HOME/opencode/commands/agy.md"
 
   validate-manifests:
     name: Validate JSON Manifests & Version Sync

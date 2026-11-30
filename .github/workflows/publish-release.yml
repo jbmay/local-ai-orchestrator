@@ -49,10 +49,10 @@ jobs:
           FULL_NAME="local-ai-orchestrator-${TAG}"
           FULL_STAGE="${STAGING_DIR}/full/${FULL_NAME}"
           mkdir -p "${FULL_STAGE}/bin" "${FULL_STAGE}/src" "${FULL_STAGE}/scripts"
-          cp -a bin/local-ai-mcp bin/local-ai-wake bin/local-ai-worker bin/local-ai-sdk-install "${FULL_STAGE}/bin/"
+          cp -a bin/* "${FULL_STAGE}/bin/"
           chmod 755 "${FULL_STAGE}/bin/"*
           cp -a src/*.py "${FULL_STAGE}/src/"
-          cp -a plugin.json rules skills agents examples LICENSE README.md version.txt "${FULL_STAGE}/"
+          cp -a plugin.json rules skills prompts agents examples LICENSE README.md version.txt "${FULL_STAGE}/"
           if [ -f CHANGELOG.md ]; then
             cp -a CHANGELOG.md "${FULL_STAGE}/"
           fi
