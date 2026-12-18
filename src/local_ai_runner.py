@@ -506,6 +506,207 @@ def _parse_pi_jsonl(raw_stdout: str) -> tuple[str, dict[str, int | None]]:
     return final_text, metrics
 
 
+class _OpencodeStreamObserver:
+    """Incremental line observer for ``opencode run --format json`` stdout."""
+
+    def __init__(self, on_event: Callable[[str, dict[str, Any]], None]) -> None:
+        self._on_event = on_event
+        self._metrics = _empty_metrics()
+        self._turns = 0
+        self._tool_calls = 0
+
+    def __call__(self, raw_line: str) -> None:
+        line = raw_line.strip()
+        if not line:
+            return
+        if not line.startswith("{"):
+            self._on_event("text", {"text": sanitize_output(line, 4000)})
+            return
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            self._on_event("text", {"text": sanitize_output(line, 4000)})
+            return
+        if not isinstance(event, dict):
+            return
+
+        ev_type = str(event.get("type") or "")
+        part = event.get("part") if isinstance(event.get("part"), dict) else {}
+
+        if ev_type == "text":
+            chunk = part.get("text") if isinstance(part.get("text"), str) else event.get("text")
+            if isinstance(chunk, str) and chunk:
+                self._on_event("text", {"text": chunk})
+        elif ev_type in ("reasoning", "thinking"):
+            chunk = part.get("text") if isinstance(part.get("text"), str) else (event.get("text") or event.get("thinking"))
+            if isinstance(chunk, str) and chunk:
+                self._on_event("thinking", {"text": chunk})
+        elif ev_type == "tool_use":
+            self._tool_calls += 1
+            state = part.get("state") if isinstance(part.get("state"), dict) else {}
+            tool_name = str(part.get("tool") or part.get("name") or event.get("tool") or "tool")
+            call_id = part.get("callID") or part.get("id") or event.get("callID")
+            tool_input = state.get("input") if "input" in state else part.get("input")
+            self._on_event(
+                "tool_call",
+                {"tool": tool_name, "call_id": call_id, "input": tool_input},
+            )
+            out_val = state.get("error") if state.get("error") else state.get("output")
+            if out_val is not None:
+                self._on_event(
+                    "tool_result",
+                    {
+                        "tool": tool_name,
+                        "call_id": call_id,
+                        "status": state.get("status"),
+                        "is_error": bool(state.get("error")),
+                        "output": sanitize_output(str(out_val), 4000),
+                    },
+                )
+        elif ev_type == "step_finish":
+            self._turns += 1
+            tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else event.get("tokens")
+            if isinstance(tokens, dict):
+                self._metrics["input_tokens"] = _add_opt_int(
+                    self._metrics["input_tokens"], tokens.get("input", tokens.get("inputTokens"))
+                )
+                self._metrics["output_tokens"] = _add_opt_int(
+                    self._metrics["output_tokens"], tokens.get("output", tokens.get("outputTokens"))
+                )
+                self._metrics["reasoning_tokens"] = _add_opt_int(
+                    self._metrics["reasoning_tokens"], tokens.get("reasoning", tokens.get("reasoningTokens"))
+                )
+                cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+                self._metrics["cached_tokens"] = _add_opt_int(
+                    self._metrics["cached_tokens"], cache.get("read", tokens.get("cacheRead"))
+                )
+                self._metrics["total_tokens"] = _add_opt_int(
+                    self._metrics["total_tokens"], tokens.get("total", tokens.get("totalTokens"))
+                )
+            snapshot = dict(self._metrics)
+            snapshot["turns"] = self._turns
+            snapshot["tool_calls"] = self._tool_calls
+            _finalize_token_metrics(snapshot)
+            self._on_event("metrics", snapshot)
+
+
+class _PiStreamObserver:
+    """Incremental line observer for ``pi --mode json`` stdout."""
+
+    def __init__(self, on_event: Callable[[str, dict[str, Any]], None]) -> None:
+        self._on_event = on_event
+        self._metrics = _empty_metrics()
+        self._turns = 0
+        self._tool_calls = 0
+        self._emitted_delta_for_turn = False
+        self._tool_names_by_id: dict[str, str] = {}
+        self._seen_exec_start_ids: set[str] = set()
+
+    def __call__(self, raw_line: str) -> None:
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            return
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(event, dict):
+            return
+
+        ev_type = str(event.get("type") or "")
+        if ev_type == "message_update":
+            ame = event.get("assistantMessageEvent") if isinstance(event.get("assistantMessageEvent"), dict) else {}
+            sub_type = str(ame.get("type") or "")
+            if sub_type == "text_delta" and isinstance(ame.get("delta"), str) and ame["delta"]:
+                self._emitted_delta_for_turn = True
+                self._on_event("text", {"text": ame["delta"]})
+            elif sub_type == "thinking_delta" and isinstance(ame.get("delta"), str) and ame["delta"]:
+                self._on_event("thinking", {"text": ame["delta"]})
+            elif sub_type == "toolcall_end":
+                tc = ame.get("toolCall") if isinstance(ame.get("toolCall"), dict) else {}
+                cid = str(tc.get("id") or "")
+                tname = str(tc.get("name") or "tool")
+                if cid:
+                    self._tool_names_by_id[cid] = tname
+                if not cid or cid not in self._seen_exec_start_ids:
+                    self._on_event(
+                        "tool_call",
+                        {"tool": tname, "call_id": cid or None, "input": tc.get("arguments")},
+                    )
+        elif ev_type == "tool_execution_start":
+            cid = str(event.get("toolCallId") or "")
+            tname = str(event.get("toolName") or self._tool_names_by_id.get(cid) or "tool")
+            if cid:
+                self._tool_names_by_id[cid] = tname
+                self._seen_exec_start_ids.add(cid)
+            self._on_event(
+                "tool_call",
+                {"tool": tname, "call_id": cid or None, "input": event.get("args")},
+            )
+        elif ev_type == "tool_execution_end":
+            cid = str(event.get("toolCallId") or "")
+            tname = str(event.get("toolName") or self._tool_names_by_id.get(cid) or "tool")
+            res = event.get("result")
+            if isinstance(res, (dict, list)):
+                out_str = json.dumps(res)
+            elif res is not None:
+                out_str = str(res)
+            else:
+                out_str = ""
+            self._on_event(
+                "tool_result",
+                {
+                    "tool": tname,
+                    "call_id": cid or None,
+                    "is_error": bool(event.get("isError", False)),
+                    "output": sanitize_output(out_str, 4000),
+                },
+            )
+        elif ev_type == "message_end":
+            msg = event.get("message") if isinstance(event.get("message"), dict) else {}
+            if msg.get("role") == "assistant":
+                self._turns += 1
+                content = msg.get("content")
+                msg_text = ""
+                if isinstance(content, str) and content.strip():
+                    msg_text = content
+                elif isinstance(content, list):
+                    parts: list[str] = []
+                    for block in content:
+                        if not isinstance(block, dict):
+                            continue
+                        btype = str(block.get("type") or "")
+                        if btype == "text" and isinstance(block.get("text"), str):
+                            parts.append(block["text"])
+                        elif btype in ("toolCall", "tool_use", "tool-call"):
+                            self._tool_calls += 1
+                    msg_text = "".join(parts).strip()
+
+                if msg_text and not self._emitted_delta_for_turn:
+                    self._on_event("text", {"text": msg_text})
+                self._emitted_delta_for_turn = False
+
+                usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else event.get("usage")
+                if isinstance(usage, dict):
+                    self._metrics["input_tokens"] = _add_opt_int(
+                        self._metrics["input_tokens"], usage.get("input", usage.get("inputTokens"))
+                    )
+                    self._metrics["output_tokens"] = _add_opt_int(
+                        self._metrics["output_tokens"], usage.get("output", usage.get("outputTokens"))
+                    )
+                    self._metrics["cached_tokens"] = _add_opt_int(
+                        self._metrics["cached_tokens"], usage.get("cacheRead", usage.get("cachedTokens"))
+                    )
+                    self._metrics["total_tokens"] = _add_opt_int(
+                        self._metrics["total_tokens"], usage.get("totalTokens", usage.get("total"))
+                    )
+                snapshot = dict(self._metrics)
+                snapshot["turns"] = self._turns
+                snapshot["tool_calls"] = self._tool_calls
+                _finalize_token_metrics(snapshot)
+                self._on_event("metrics", snapshot)
+
+
 def build_opencode_provider_overlay(
     role: RoleConfig,
     endpoint: EndpointConfig,
@@ -594,6 +795,8 @@ def _run_managed_subprocess(
     role_name: str,
     cancel_event: threading.Event | None = None,
     on_process_start: Callable[[int | None, Callable[[], None]], None] | None = None,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    line_observer: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     if cancel_event is not None and cancel_event.is_set():
         return {
@@ -607,6 +810,39 @@ def _run_managed_subprocess(
 
     started = time.monotonic()
     proc: subprocess.Popen[str] | None = None
+    t_out: threading.Thread | None = None
+    t_err: threading.Thread | None = None
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+
+    def _drain_stream(
+        stream: Any,
+        bucket: list[str],
+        cb: Callable[[str], None] | None,
+    ) -> None:
+        if stream is None:
+            return
+        try:
+            for line in stream:
+                bucket.append(line)
+                if cb is not None:
+                    try:
+                        cb(line)
+                    except Exception:  # noqa: BLE001
+                        pass
+        finally:
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _emit_stderr(line: str) -> None:
+        if on_event is None:
+            return
+        cleaned = sanitize_output(line, 4000)
+        if cleaned:
+            on_event("stderr", {"text": cleaned})
+
     try:
         proc = subprocess.Popen(
             cmd,
@@ -615,15 +851,34 @@ def _run_managed_subprocess(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            bufsize=1,
             env=env,
             start_new_session=True,
         )
         if on_process_start is not None:
             on_process_start(proc.pid, lambda p=proc: _kill_process_group(p))
 
-        raw_stdout, raw_stderr = proc.communicate(timeout=timeout_seconds)
+        t_out = threading.Thread(
+            target=_drain_stream,
+            args=(proc.stdout, stdout_lines, line_observer),
+            daemon=True,
+        )
+        t_err = threading.Thread(
+            target=_drain_stream,
+            args=(proc.stderr, stderr_lines, _emit_stderr if on_event is not None else None),
+            daemon=True,
+        )
+        t_out.start()
+        t_err.start()
+
+        proc.wait(timeout=timeout_seconds)
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+
+        raw_stdout = "".join(stdout_lines)
+        raw_stderr = "".join(stderr_lines)
         duration = round(time.monotonic() - started, 2)
-        parsed_text, metrics = parser(raw_stdout or "")
+        parsed_text, metrics = parser(raw_stdout)
 
         if cancel_event is not None and cancel_event.is_set():
             return {
@@ -636,7 +891,7 @@ def _run_managed_subprocess(
             }
 
         stdout = sanitize_output(parsed_text, max_output_chars)
-        stderr = sanitize_output(raw_stderr or "", max_chars=4000)
+        stderr = sanitize_output(raw_stderr, max_chars=4000)
 
         if proc.returncode == 0:
             body = stdout or stderr or "(no output)"
@@ -657,9 +912,13 @@ def _run_managed_subprocess(
         if proc is not None:
             _kill_process_group(proc)
             try:
-                proc.communicate(timeout=5)
+                proc.wait(timeout=5)
             except Exception:  # noqa: BLE001
                 pass
+        if t_out is not None:
+            t_out.join(timeout=1.0)
+        if t_err is not None:
+            t_err.join(timeout=1.0)
         return {
             "ok": False,
             "exit_code": 124,
@@ -691,6 +950,7 @@ def run_opencode(
     provider_timeout_seconds: int = 3600,
     cancel_event: threading.Event | None = None,
     on_process_start: Callable[[int | None, Callable[[], None]], None] | None = None,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     if effort not in EFFORT_LEVELS:
         return {
@@ -753,6 +1013,8 @@ def run_opencode(
         role_name=role.name,
         cancel_event=cancel_event,
         on_process_start=on_process_start,
+        on_event=on_event,
+        line_observer=_OpencodeStreamObserver(on_event) if on_event is not None else None,
     )
 
 
@@ -808,6 +1070,7 @@ def run_pi(
     max_output_chars: int = 12000,
     cancel_event: threading.Event | None = None,
     on_process_start: Callable[[int | None, Callable[[], None]], None] | None = None,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     if effort not in EFFORT_LEVELS:
         return {
@@ -883,6 +1146,8 @@ def run_pi(
             role_name=role.name,
             cancel_event=cancel_event,
             on_process_start=on_process_start,
+            on_event=on_event,
+            line_observer=_PiStreamObserver(on_event) if on_event is not None else None,
         )
     finally:
         if tmp_dir_obj is not None:
@@ -931,191 +1196,233 @@ def validate_worker_command(command: str) -> str | None:
     return None
 
 
-def _build_sdk_tools(root: Path, is_scout: bool) -> list[Any]:
+def _build_sdk_tools(
+    root: Path,
+    is_scout: bool,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
+) -> list[Any]:
     """Build thread-safe tools that resolve all paths/commands explicitly against ``root``."""
+
+    def _emit_tool(tool_name: str, args_payload: dict[str, Any], fn: Callable[[], str]) -> str:
+        if on_event is not None:
+            try:
+                on_event("tool_call", {"tool": tool_name, "input": args_payload})
+            except Exception:  # noqa: BLE001
+                pass
+        res = fn()
+        if on_event is not None:
+            try:
+                on_event(
+                    "tool_result",
+                    {"tool": tool_name, "output": sanitize_output(str(res), 4000)},
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        return res
 
     def read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
         """Read UTF-8 text lines from a file resolved relative to the task working directory."""
-        target = _resolve_tool_path(root, path)
-        if not target.is_file():
-            return f"Error: file not found: {target}"
-        start = max(1, int(start_line))
-        end = max(start, min(int(end_line), start + 399))
-        try:
-            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-        except Exception as exc:  # noqa: BLE001
-            return f"Error reading {target}: {exc}"
-        total = len(lines)
-        chunk = [f"{idx}: {lines[idx - 1]}" for idx in range(start, min(end, total) + 1)]
-        header = f"File: {target} (showing lines {start}-{min(end, total)} of {total})"
-        return sanitize_output(header + "\n" + "\n".join(chunk), max_chars=24000)
+        def _run() -> str:
+            target = _resolve_tool_path(root, path)
+            if not target.is_file():
+                return f"Error: file not found: {target}"
+            start = max(1, int(start_line))
+            end = max(start, min(int(end_line), start + 399))
+            try:
+                lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+            except Exception as exc:  # noqa: BLE001
+                return f"Error reading {target}: {exc}"
+            total = len(lines)
+            chunk = [f"{idx}: {lines[idx - 1]}" for idx in range(start, min(end, total) + 1)]
+            header = f"File: {target} (showing lines {start}-{min(end, total)} of {total})"
+            return sanitize_output(header + "\n" + "\n".join(chunk), max_chars=24000)
+
+        return _emit_tool("read_file", {"path": path, "start_line": start_line, "end_line": end_line}, _run)
 
     def list_directory(path: str = ".", max_entries: int = 200) -> str:
         """List directory entries resolved relative to the task working directory."""
-        target = _resolve_tool_path(root, path)
-        if not target.is_dir():
-            return f"Error: directory not found: {target}"
-        limit = max(1, min(int(max_entries), 500))
-        try:
-            entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name))
-        except Exception as exc:  # noqa: BLE001
-            return f"Error listing {target}: {exc}"
-        rendered = [f"{e.name}/" if e.is_dir() else e.name for e in entries[:limit]]
-        suffix = f"\n... ({len(entries) - limit} more entries)" if len(entries) > limit else ""
-        return f"Directory: {target}\n" + "\n".join(rendered) + suffix
+        def _run() -> str:
+            target = _resolve_tool_path(root, path)
+            if not target.is_dir():
+                return f"Error: directory not found: {target}"
+            limit = max(1, min(int(max_entries), 500))
+            try:
+                entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name))
+            except Exception as exc:  # noqa: BLE001
+                return f"Error listing {target}: {exc}"
+            rendered = [f"{e.name}/" if e.is_dir() else e.name for e in entries[:limit]]
+            suffix = f"\n... ({len(entries) - limit} more entries)" if len(entries) > limit else ""
+            return f"Directory: {target}\n" + "\n".join(rendered) + suffix
+
+        return _emit_tool("list_directory", {"path": path, "max_entries": max_entries}, _run)
 
     def search_files(pattern: str, path: str = ".", glob: str = "", max_matches: int = 100) -> str:
         """Search file contents using regex, resolved relative to the task working directory."""
-        target = _resolve_tool_path(root, path)
-        if not target.exists():
-            return f"Error: path not found: {target}"
-        limit = max(1, min(int(max_matches), 300))
-        rg_bin = shutil.which("rg")
-        if rg_bin:
-            cmd = [rg_bin, "--line-number", "--no-heading", "--color", "never"]
-            if glob:
-                cmd.extend(["--glob", glob])
-            cmd.extend(["-e", pattern, str(target)])
-            proc = subprocess.run(
-                cmd,
-                cwd=str(root),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                env=_clean_subprocess_env(),
-                check=False,
-            )
-            if proc.returncode in (0, 1):
-                lines = proc.stdout.splitlines()
-                if not lines:
-                    return f"No matches for {pattern!r} in {target}."
-                out = "\n".join(lines[:limit])
-                if len(lines) > limit:
-                    out += f"\n... ({len(lines) - limit} more matches)"
-                return sanitize_output(out, max_chars=24000)
-            return f"Search error (exit {proc.returncode}): {sanitize_output(proc.stderr, 2000)}"
+        def _run() -> str:
+            target = _resolve_tool_path(root, path)
+            if not target.exists():
+                return f"Error: path not found: {target}"
+            limit = max(1, min(int(max_matches), 300))
+            rg_bin = shutil.which("rg")
+            if rg_bin:
+                cmd = [rg_bin, "--line-number", "--no-heading", "--color", "never"]
+                if glob:
+                    cmd.extend(["--glob", glob])
+                cmd.extend(["-e", pattern, str(target)])
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(root),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    env=_clean_subprocess_env(),
+                    check=False,
+                )
+                if proc.returncode in (0, 1):
+                    lines = proc.stdout.splitlines()
+                    if not lines:
+                        return f"No matches for {pattern!r} in {target}."
+                    out = "\n".join(lines[:limit])
+                    if len(lines) > limit:
+                        out += f"\n... ({len(lines) - limit} more matches)"
+                    return sanitize_output(out, max_chars=24000)
+                return f"Search error (exit {proc.returncode}): {sanitize_output(proc.stderr, 2000)}"
 
-        try:
-            regex = re.compile(pattern)
-        except re.error as exc:
-            return f"Invalid regex {pattern!r}: {exc}"
-        matches: list[str] = []
-        files = [target] if target.is_file() else sorted(p for p in target.rglob("*") if p.is_file())
-        for file_path in files:
-            if ".git" in file_path.parts:
-                continue
-            if glob and not fnmatch.fnmatch(file_path.name, glob):
-                continue
             try:
-                for lineno, line in enumerate(
-                    file_path.read_text(encoding="utf-8", errors="replace").splitlines(),
-                    start=1,
-                ):
-                    if regex.search(line):
-                        matches.append(f"{file_path}:{lineno}:{line}")
-                        if len(matches) >= limit:
-                            return sanitize_output("\n".join(matches), max_chars=24000)
-            except OSError:
-                continue
-        return sanitize_output("\n".join(matches), max_chars=24000) if matches else f"No matches for {pattern!r}."
+                regex = re.compile(pattern)
+            except re.error as exc:
+                return f"Invalid regex {pattern!r}: {exc}"
+            matches: list[str] = []
+            files = [target] if target.is_file() else sorted(p for p in target.rglob("*") if p.is_file())
+            for file_path in files:
+                if ".git" in file_path.parts:
+                    continue
+                if glob and not fnmatch.fnmatch(file_path.name, glob):
+                    continue
+                try:
+                    for lineno, line in enumerate(
+                        file_path.read_text(encoding="utf-8", errors="replace").splitlines(),
+                        start=1,
+                    ):
+                        if regex.search(line):
+                            matches.append(f"{file_path}:{lineno}:{line}")
+                            if len(matches) >= limit:
+                                return sanitize_output("\n".join(matches), max_chars=24000)
+                except OSError:
+                    continue
+            return sanitize_output("\n".join(matches), max_chars=24000) if matches else f"No matches for {pattern!r}."
+
+        return _emit_tool("search_files", {"pattern": pattern, "path": path, "glob": glob}, _run)
 
     def run_readonly_command(command: str, timeout_seconds: int = 60) -> str:
         """Execute an allowlisted read-only diagnostic shell command in the task working directory."""
-        violation = validate_scout_command(command)
-        if violation:
-            return f"Denied: {violation}"
-        timeout = max(5, min(int(timeout_seconds), 120))
-        try:
-            proc = subprocess.run(
-                ["bash", "-lc", command],
-                cwd=str(root),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env=_clean_subprocess_env(),
-                check=False,
-            )
-            out = "\n".join(
-                part
-                for part in (
-                    sanitize_output(proc.stdout, 16000),
-                    f"stderr:\n{sanitize_output(proc.stderr, 4000)}" if proc.stderr.strip() else "",
+        def _run() -> str:
+            violation = validate_scout_command(command)
+            if violation:
+                return f"Denied: {violation}"
+            timeout = max(5, min(int(timeout_seconds), 120))
+            try:
+                proc = subprocess.run(
+                    ["bash", "-lc", command],
+                    cwd=str(root),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    env=_clean_subprocess_env(),
+                    check=False,
                 )
-                if part
-            )
-            return f"exit_code={proc.returncode}\n{out or '(no output)'}"
-        except subprocess.TimeoutExpired:
-            return f"Error: command timed out after {timeout}s."
-        except Exception as exc:  # noqa: BLE001
-            return f"Error executing command: {exc}"
+                out = "\n".join(
+                    part
+                    for part in (
+                        sanitize_output(proc.stdout, 16000),
+                        f"stderr:\n{sanitize_output(proc.stderr, 4000)}" if proc.stderr.strip() else "",
+                    )
+                    if part
+                )
+                return f"exit_code={proc.returncode}\n{out or '(no output)'}"
+            except subprocess.TimeoutExpired:
+                return f"Error: command timed out after {timeout}s."
+            except Exception as exc:  # noqa: BLE001
+                return f"Error executing command: {exc}"
+
+        return _emit_tool("run_readonly_command", {"command": command}, _run)
 
     if is_scout:
         return [read_file, list_directory, search_files, run_readonly_command]
 
     def write_file(path: str, content: str) -> str:
         """Create or overwrite a UTF-8 file inside the task working directory."""
-        target = _resolve_tool_path(root, path)
-        if not _is_within_root(root, target):
-            return f"Denied: refusing to write outside working directory {root}: {target}"
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-            return f"Wrote {len(content)} chars to {target}."
-        except Exception as exc:  # noqa: BLE001
-            return f"Error writing {target}: {exc}"
+        def _run() -> str:
+            target = _resolve_tool_path(root, path)
+            if not _is_within_root(root, target):
+                return f"Denied: refusing to write outside working directory {root}: {target}"
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+                return f"Wrote {len(content)} chars to {target}."
+            except Exception as exc:  # noqa: BLE001
+                return f"Error writing {target}: {exc}"
+
+        return _emit_tool("write_file", {"path": path, "chars": len(content)}, _run)
 
     def edit_file(path: str, target_text: str, replacement_text: str) -> str:
         """Replace exact text inside a UTF-8 file within the task working directory."""
-        target = _resolve_tool_path(root, path)
-        if not _is_within_root(root, target):
-            return f"Denied: refusing to edit outside working directory {root}: {target}"
-        if not target.is_file():
-            return f"Error: file not found: {target}"
-        if not target_text:
-            return "Error: target_text must not be empty."
-        try:
-            original = target.read_text(encoding="utf-8")
-            count = original.count(target_text)
-            if count == 0:
-                return f"Error: target_text not found in {target}."
-            updated = original.replace(target_text, replacement_text)
-            target.write_text(updated, encoding="utf-8")
-            return f"Replaced {count} occurrence(s) in {target}."
-        except Exception as exc:  # noqa: BLE001
-            return f"Error editing {target}: {exc}"
+        def _run() -> str:
+            target = _resolve_tool_path(root, path)
+            if not _is_within_root(root, target):
+                return f"Denied: refusing to edit outside working directory {root}: {target}"
+            if not target.is_file():
+                return f"Error: file not found: {target}"
+            if not target_text:
+                return "Error: target_text must not be empty."
+            try:
+                original = target.read_text(encoding="utf-8")
+                count = original.count(target_text)
+                if count == 0:
+                    return f"Error: target_text not found in {target}."
+                updated = original.replace(target_text, replacement_text)
+                target.write_text(updated, encoding="utf-8")
+                return f"Replaced {count} occurrence(s) in {target}."
+            except Exception as exc:  # noqa: BLE001
+                return f"Error editing {target}: {exc}"
+
+        return _emit_tool("edit_file", {"path": path}, _run)
 
     def run_command(command: str, timeout_seconds: int = 120) -> str:
         """Run a build, test, or inspection shell command in the task working directory."""
-        violation = validate_worker_command(command)
-        if violation:
-            return f"Denied: {violation}"
-        timeout = max(5, min(int(timeout_seconds), 300))
-        try:
-            proc = subprocess.run(
-                ["bash", "-lc", command],
-                cwd=str(root),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env=_clean_subprocess_env(),
-                check=False,
-            )
-            out = "\n".join(
-                part
-                for part in (
-                    sanitize_output(proc.stdout, 16000),
-                    f"stderr:\n{sanitize_output(proc.stderr, 4000)}" if proc.stderr.strip() else "",
+        def _run() -> str:
+            violation = validate_worker_command(command)
+            if violation:
+                return f"Denied: {violation}"
+            timeout = max(5, min(int(timeout_seconds), 300))
+            try:
+                proc = subprocess.run(
+                    ["bash", "-lc", command],
+                    cwd=str(root),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    env=_clean_subprocess_env(),
+                    check=False,
                 )
-                if part
-            )
-            return f"exit_code={proc.returncode}\n{out or '(no output)'}"
-        except subprocess.TimeoutExpired:
-            return f"Error: command timed out after {timeout}s."
-        except Exception as exc:  # noqa: BLE001
-            return f"Error executing command: {exc}"
+                out = "\n".join(
+                    part
+                    for part in (
+                        sanitize_output(proc.stdout, 16000),
+                        f"stderr:\n{sanitize_output(proc.stderr, 4000)}" if proc.stderr.strip() else "",
+                    )
+                    if part
+                )
+                return f"exit_code={proc.returncode}\n{out or '(no output)'}"
+            except subprocess.TimeoutExpired:
+                return f"Error: command timed out after {timeout}s."
+            except Exception as exc:  # noqa: BLE001
+                return f"Error executing command: {exc}"
+
+        return _emit_tool("run_command", {"command": command}, _run)
 
     return [read_file, list_directory, search_files, write_file, edit_file, run_command]
 
@@ -1130,6 +1437,7 @@ def run_sdk(
     max_output_chars: int = 12000,
     cancel_event: threading.Event | None = None,
     on_process_start: Callable[[int | None, Callable[[], None]], None] | None = None,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     if effort not in EFFORT_LEVELS:
         return {
@@ -1172,7 +1480,7 @@ def run_sdk(
         }
 
     root = cwd.resolve()
-    tools = _build_sdk_tools(root, is_scout=role.is_scout)
+    tools = _build_sdk_tools(root, is_scout=role.is_scout, on_event=on_event)
     system_instructions = (
         f"{role.system_instructions}\n\n"
         f"Working directory: {root}\n"
@@ -1250,6 +1558,10 @@ def run_sdk(
                 metrics["tool_calls"] = len(seen_tool_ids) + anon_tool_calls
             except Exception:  # noqa: BLE001
                 pass
+            if on_event is not None:
+                if text:
+                    on_event("text", {"text": sanitize_output(text, max_output_chars)})
+                on_event("metrics", dict(metrics))
             return text, metrics
 
     try:
@@ -1301,6 +1613,7 @@ def run_worker_backend(
     provider_timeout_seconds: int = 3600,
     cancel_event: threading.Event | None = None,
     on_process_start: Callable[[int | None, Callable[[], None]], None] | None = None,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     if backend == "opencode":
         return run_opencode(
@@ -1314,6 +1627,7 @@ def run_worker_backend(
             provider_timeout_seconds=provider_timeout_seconds,
             cancel_event=cancel_event,
             on_process_start=on_process_start,
+            on_event=on_event,
         )
     if backend == "pi":
         return run_pi(
@@ -1326,6 +1640,7 @@ def run_worker_backend(
             max_output_chars,
             cancel_event=cancel_event,
             on_process_start=on_process_start,
+            on_event=on_event,
         )
     if backend == "sdk":
         return run_sdk(
@@ -1338,6 +1653,7 @@ def run_worker_backend(
             max_output_chars,
             cancel_event=cancel_event,
             on_process_start=on_process_start,
+            on_event=on_event,
         )
     return {
         "ok": False,

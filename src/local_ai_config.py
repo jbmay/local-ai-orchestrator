@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -60,6 +61,62 @@ def default_state_db_path() -> Path:
     xdg = os.environ.get("XDG_STATE_HOME", "").strip()
     base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
     return base / "local-ai-orchestrator" / "sessions.db"
+
+
+def default_hub_db_path() -> Path:
+    override = os.environ.get("LOCAL_AI_HUB_DB", "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+    return base / "local-ai-orchestrator" / "hub.db"
+
+
+def default_host_id() -> str:
+    override = os.environ.get("LOCAL_AI_HOST_ID", "").strip()
+    if override:
+        return override
+    return socket.gethostname().strip() or "localhost"
+
+
+def _parse_bool_value(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    return default
+
+
+def resolve_dashboard_token(
+    token: str | None = None,
+    token_env: str | None = "LOCAL_AI_DASHBOARD_TOKEN",
+    token_file: Path | None = None,
+) -> str | None:
+    """Resolve a dashboard bearer token from env var, token_file, or literal fallback."""
+    if token_env:
+        val = os.environ.get(token_env, "").strip()
+        if val:
+            return val
+    if token_file is not None:
+        expanded = token_file.expanduser()
+        if expanded.is_file():
+            env_map = parse_env_file(expanded)
+            for key in (token_env, "LOCAL_AI_DASHBOARD_TOKEN", "DASHBOARD_TOKEN"):
+                if key and env_map.get(key, "").strip():
+                    return env_map[key].strip()
+            raw = expanded.read_text(encoding="utf-8", errors="replace").strip()
+            if raw and "\n" not in raw and "=" not in raw:
+                return raw
+    if token and str(token).strip():
+        return str(token).strip()
+    return None
 
 
 def sanitize_output(text: str, max_chars: int = 12000) -> str:
@@ -208,6 +265,29 @@ class RoleConfig:
 
 
 @dataclass(frozen=True)
+class DashboardConfig:
+    host_id: str = field(default_factory=default_host_id)
+    push_url: str | None = None
+    token: str | None = None
+    token_env: str | None = "LOCAL_AI_DASHBOARD_TOKEN"
+    token_file: Path | None = None
+    metadata_only: bool = False
+    push_interval_ms: int = 250
+    heartbeat_seconds: int = 15
+    max_session_event_bytes: int = 2_097_152
+    max_finished_rows: int = 100
+    listen_host: str = "127.0.0.1"
+    listen_port: int = 8420
+
+    def resolved_token(self) -> str | None:
+        return resolve_dashboard_token(
+            token=self.token,
+            token_env=self.token_env,
+            token_file=self.token_file,
+        )
+
+
+@dataclass(frozen=True)
 class OrchestratorConfig:
     config_path: Path
     exists: bool
@@ -218,6 +298,7 @@ class OrchestratorConfig:
     prewarm_timeout_seconds: int = 600
     provider_timeout_seconds: int = 3600
     state_db: Path = field(default_factory=default_state_db_path)
+    dashboard: DashboardConfig = field(default_factory=DashboardConfig)
     endpoints: dict[str, EndpointConfig] = field(default_factory=dict)
     roles: dict[str, RoleConfig] = field(default_factory=dict)
     load_error: str | None = None
@@ -315,6 +396,62 @@ def _parse_wake(raw: Any, endpoint_name: str) -> WakeConfig | None:
         command=command,
         timeout_seconds=max(5, int(raw.get("timeout_seconds", 120))),
         poll_interval_seconds=max(1, int(raw.get("poll_interval_seconds", 3))),
+    )
+
+
+def _parse_dashboard(raw_dash: Any) -> DashboardConfig:
+    if raw_dash is None:
+        raw_map: dict[str, Any] = {}
+    elif isinstance(raw_dash, dict):
+        raw_map = raw_dash
+    else:
+        raise ValueError("'dashboard' must be a JSON object.")
+
+    env_host_id = os.environ.get("LOCAL_AI_HOST_ID", "").strip()
+    host_id = env_host_id or str(raw_map.get("host_id") or "").strip() or default_host_id()
+
+    env_push_url = os.environ.get("LOCAL_AI_DASHBOARD_PUSH_URL", "").strip()
+    raw_push_url = env_push_url if env_push_url else raw_map.get("push_url")
+    push_url = str(raw_push_url).strip().rstrip("/") if raw_push_url else None
+
+    token = str(raw_map["token"]).strip() if raw_map.get("token") else None
+    if "token_env" in raw_map:
+        token_env = str(raw_map["token_env"]).strip() if raw_map["token_env"] else None
+    else:
+        token_env = "LOCAL_AI_DASHBOARD_TOKEN"
+
+    env_token_file = os.environ.get("LOCAL_AI_DASHBOARD_TOKEN_FILE", "").strip()
+    raw_token_file = env_token_file if env_token_file else raw_map.get("token_file")
+    token_file = Path(str(raw_token_file)).expanduser() if raw_token_file else None
+
+    env_meta = os.environ.get("LOCAL_AI_DASHBOARD_METADATA_ONLY")
+    if env_meta is not None and env_meta.strip() != "":
+        metadata_only = _parse_bool_value(env_meta, default=False)
+    else:
+        metadata_only = _parse_bool_value(raw_map.get("metadata_only"), default=False)
+
+    push_interval_ms = max(50, min(5000, int(raw_map.get("push_interval_ms", 250))))
+    heartbeat_seconds = max(5, min(120, int(raw_map.get("heartbeat_seconds", 15))))
+    max_session_event_bytes = max(
+        65_536, min(20_971_520, int(raw_map.get("max_session_event_bytes", 2_097_152)))
+    )
+    max_finished_rows = max(10, min(5000, int(raw_map.get("max_finished_rows", 100))))
+    listen_host = str(raw_map.get("listen_host") or "127.0.0.1").strip() or "127.0.0.1"
+    listen_port = max(1, min(65535, int(raw_map.get("listen_port", 8420))))
+
+    return DashboardConfig(
+        host_id=host_id,
+        push_url=push_url,
+        token=token,
+        token_env=token_env,
+        token_file=token_file,
+        metadata_only=metadata_only,
+        push_interval_ms=push_interval_ms,
+        heartbeat_seconds=heartbeat_seconds,
+        max_session_event_bytes=max_session_event_bytes,
+        max_finished_rows=max_finished_rows,
+        listen_host=listen_host,
+        listen_port=listen_port,
     )
 
 
@@ -451,6 +588,8 @@ def parse_config_dict(raw: dict[str, Any], config_path: Path, exists: bool = Tru
             timeout_seconds=role_timeout_seconds,
         )
 
+    dashboard_cfg = _parse_dashboard(raw.get("dashboard"))
+
     return OrchestratorConfig(
         config_path=config_path,
         exists=exists,
@@ -461,6 +600,7 @@ def parse_config_dict(raw: dict[str, Any], config_path: Path, exists: bool = Tru
         prewarm_timeout_seconds=prewarm_timeout_seconds,
         provider_timeout_seconds=provider_timeout_seconds,
         state_db=state_db,
+        dashboard=dashboard_cfg,
         endpoints=endpoints,
         roles=roles,
     )
@@ -474,6 +614,7 @@ def load_config(path: Path | None = None) -> OrchestratorConfig:
             config_path=cfg_path,
             exists=False,
             default_backend=env_backend if env_backend in BACKENDS else "opencode",
+            dashboard=_parse_dashboard(None),
             load_error=None,
         )
     try:

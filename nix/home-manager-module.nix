@@ -256,6 +256,19 @@ let
     prewarm_timeout_seconds = cfg.prewarmTimeoutSeconds;
     provider_timeout_seconds = cfg.providerTimeoutSeconds;
     state_db = cfg.stateDbPath;
+    dashboard = stripNulls {
+      host_id = cfg.dashboard.hostId;
+      push_url = cfg.dashboard.pushUrl;
+      token_env = cfg.dashboard.tokenEnv;
+      token_file = cfg.dashboard.tokenFile;
+      metadata_only = cfg.dashboard.metadataOnly;
+      push_interval_ms = cfg.dashboard.pushIntervalMs;
+      heartbeat_seconds = cfg.dashboard.heartbeatSeconds;
+      max_session_event_bytes = cfg.dashboard.maxSessionEventBytes;
+      max_finished_rows = cfg.dashboard.maxFinishedRows;
+      listen_host = cfg.dashboard.listenHost;
+      listen_port = cfg.dashboard.listenPort;
+    };
     endpoints = lib.mapAttrs (_: normalizeEndpoint) cfg.endpoints;
     roles = lib.mapAttrs (_: normalizeRole) cfg.roles;
   };
@@ -450,7 +463,82 @@ in
     installCliPackages = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Install local-ai-mcp, local-ai-wake, local-ai-worker, local-ai-sdk-install, and (if enabled) agy-delegate into home.packages.";
+      description = "Install local-ai-mcp, local-ai-wake, local-ai-worker, local-ai-dashboard, local-ai-sdk-install, and (if enabled) agy-delegate into home.packages.";
+    };
+
+    dashboard = {
+      hostId = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Explicit host identifier reported to the central dashboard hub (defaults to system hostname).";
+      };
+      pushUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional base URL of a central local-ai-dashboard hub to push session telemetry to.";
+      };
+      tokenEnv = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = "LOCAL_AI_DASHBOARD_TOKEN";
+        description = "Environment variable name holding the bearer token for pushing telemetry to the hub.";
+      };
+      tokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Path to a mode-0600 env or secret file holding the hub ingest bearer token.";
+      };
+      metadataOnly = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "When true, push only session status/metrics to the hub and omit prompts and live transcript text.";
+      };
+      pushIntervalMs = lib.mkOption {
+        type = lib.types.int;
+        default = 250;
+        description = "Batch interval in milliseconds for outbound hub telemetry pushes.";
+      };
+      heartbeatSeconds = lib.mkOption {
+        type = lib.types.int;
+        default = 15;
+        description = "Heartbeat interval in seconds for active sessions pushed to the hub.";
+      };
+      maxSessionEventBytes = lib.mkOption {
+        type = lib.types.int;
+        default = 2097152;
+        description = "Maximum live transcript event bytes retained per session in SQLite.";
+      };
+      maxFinishedRows = lib.mkOption {
+        type = lib.types.int;
+        default = 100;
+        description = "Maximum finished sessions retained in the local SQLite store.";
+      };
+      listenHost = lib.mkOption {
+        type = lib.types.str;
+        default = "127.0.0.1";
+        description = "Default bind address for local-ai-dashboard in local mode.";
+      };
+      listenPort = lib.mkOption {
+        type = lib.types.int;
+        default = 8420;
+        description = "Default listen port for local-ai-dashboard.";
+      };
+      localService = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Run a systemd user service for the local workstation dashboard (Linux only).";
+        };
+        host = lib.mkOption {
+          type = lib.types.str;
+          default = "127.0.0.1";
+          description = "Bind address for the local-ai-dashboard systemd user service.";
+        };
+        port = lib.mkOption {
+          type = lib.types.int;
+          default = 8420;
+          description = "Listen port for the local-ai-dashboard systemd user service.";
+        };
+      };
     };
 
     configureAgy = lib.mkOption {
@@ -501,8 +589,26 @@ in
           builtPackages.local-ai-mcp
           builtPackages.local-ai-wake
           builtPackages.local-ai-worker
+          builtPackages.local-ai-dashboard
           builtPackages.local-ai-sdk-install
         ] ++ lib.optional cfg.configureAgyDelegate builtPackages.agy-delegate;
+      })
+
+      (lib.mkIf (cfg.dashboard.localService.enable && pkgs.stdenv.isLinux) {
+        systemd.user.services.local-ai-dashboard = {
+          Unit = {
+            Description = "Local AI Orchestrator Dashboard";
+            After = [ "network-online.target" ];
+          };
+          Service = {
+            ExecStart = "${builtPackages.local-ai-dashboard}/bin/local-ai-dashboard --mode local --host ${lib.escapeShellArg cfg.dashboard.localService.host} --port ${toString cfg.dashboard.localService.port}";
+            Restart = "on-failure";
+            RestartSec = 5;
+          };
+          Install = {
+            WantedBy = [ "default.target" ];
+          };
+        };
       })
 
       (lib.mkIf cfg.configureAgyDelegate {

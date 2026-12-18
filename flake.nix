@@ -83,6 +83,18 @@
             '';
           };
 
+          local-ai-dashboard = pkgs.writeShellApplication {
+            name = "local-ai-dashboard";
+            runtimeInputs = [
+              pkgs.coreutils
+              pythonPackage
+            ];
+            text = ''
+              export PYTHONPATH="${srcDir}''${PYTHONPATH:+:$PYTHONPATH}"
+              exec python3 ${srcDir}/local_ai_dashboard.py "$@"
+            '';
+          };
+
           local-ai-sdk-install = pkgs.writeShellApplication {
             name = "local-ai-sdk-install";
             runtimeInputs = [
@@ -119,6 +131,7 @@
               local-ai-mcp
               local-ai-wake
               local-ai-worker
+              local-ai-dashboard
               local-ai-sdk-install
               agy-delegate
             ];
@@ -129,6 +142,7 @@
             local-ai-mcp
             local-ai-wake
             local-ai-worker
+            local-ai-dashboard
             local-ai-sdk-install
             agy-delegate
             default

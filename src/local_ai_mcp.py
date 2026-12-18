@@ -13,9 +13,12 @@ Exposes four hardware-agnostic MCP tools:
 
 from __future__ import annotations
 
+import atexit
 import concurrent.futures
 import json
 import logging
+import os
+import secrets
 import sys
 import threading
 import time
@@ -57,9 +60,29 @@ def get_session_store(cfg: OrchestratorConfig) -> SessionStore:
     with _STORE_LOCK:
         store = _STORES.get(db_path)
         if store is None:
-            store = SessionStore(db_path)
+            store = SessionStore(
+                db_path,
+                max_finished_rows=cfg.dashboard.max_finished_rows,
+                host_id=cfg.dashboard.host_id,
+                max_event_bytes=cfg.dashboard.max_session_event_bytes,
+                dashboard=cfg.dashboard,
+            )
             _STORES[db_path] = store
         return store
+
+
+def _close_all_stores() -> None:
+    with _STORE_LOCK:
+        stores = list(_STORES.values())
+        _STORES.clear()
+    for store in stores:
+        try:
+            store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+atexit.register(_close_all_stores)
 
 
 def get_config() -> OrchestratorConfig:
@@ -384,7 +407,9 @@ def _format_worker_header(
 
 def tool_local_ai_status(cfg: OrchestratorConfig, _args: dict[str, Any]) -> tuple[bool, str]:
     report = build_status_report(cfg)
-    report["sessions"] = get_session_store(cfg).snapshot()
+    store = get_session_store(cfg)
+    store.report_endpoints(report["endpoints"])
+    report["sessions"] = store.snapshot()
     return cfg.load_error is None, json.dumps(report, indent=2)
 
 
@@ -477,6 +502,7 @@ def tool_run_worker(cfg: OrchestratorConfig, args: dict[str, Any]) -> tuple[bool
             provider_timeout_seconds=cfg.provider_timeout_seconds,
             cancel_event=handle.cancel_event,
             on_process_start=lambda pid, cb, s=session_id: store.attach_process(s, pid, cb),
+            on_event=lambda et, pl, s=session_id: store.append_event(s, et, pl),
         )
         store.finish(
             session_id,
@@ -583,6 +609,7 @@ def tool_run_parallel_workers(cfg: OrchestratorConfig, args: dict[str, Any]) -> 
 
     store = get_session_store(cfg)
     wave_started = time.monotonic()
+    wave_id = f"wave-{os.getpid()}-{secrets.token_hex(3)}"
     for item in validated:
         sid, handle = store.register(
             tool="run_parallel_workers",
@@ -594,6 +621,7 @@ def tool_run_parallel_workers(cfg: OrchestratorConfig, args: dict[str, Any]) -> 
             effort=item["effort"],
             task_id=item["id"],
             phase="starting",
+            wave_id=wave_id,
         )
         item["session_id"] = sid
         item["handle"] = handle
@@ -654,6 +682,7 @@ def tool_run_parallel_workers(cfg: OrchestratorConfig, args: dict[str, Any]) -> 
                     provider_timeout_seconds=cfg.provider_timeout_seconds,
                     cancel_event=handle.cancel_event,
                     on_process_start=lambda pid, cb, s=sid: store.attach_process(s, pid, cb),
+                    on_event=lambda et, pl, s=sid: store.append_event(s, et, pl),
                 )
             except Exception as exc:  # noqa: BLE001
                 res = {

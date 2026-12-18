@@ -161,6 +161,64 @@ agy-delegate --model gemini-4-neon-high -- 'Review src/auth.ts for session expir
 
 On NixOS, set `programs.local-ai-orchestrator.agyPackage = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.antigravity-cli;` if you want `agy` bundled onto `agy-delegate`'s `PATH` automatically.
 
+## Live Monitoring Dashboard (`local-ai-dashboard`)
+
+Monitor active and recent subagents (`agy` MCP runs and `local-ai-worker` CLI runs), parallel waves, `llama-swap` loaded models, and real-time streaming transcripts (`text`, collapsible `thinking`, `tool_call`/`tool_result`, `stderr`, and rolling token/turn metrics).
+
+### Local Mode (Single Workstation)
+
+```bash
+# Binds http://127.0.0.1:8420 with no auth; reads local sessions.db and probes endpoints
+local-ai-dashboard
+```
+
+In local mode, the UI supports **Cancel** on running/orphaned workers and **Wake** on wake-configured endpoints.
+
+### Hub Mode (Multi-Workstation / LAN / Homelab)
+
+Run one central hub (read-only UI) and configure workstations to push batched lifecycle events, heartbeats, endpoint snapshots, and live transcript events asynchronously (fail-open if the hub is unreachable):
+
+```bash
+# On the hub (requires an ingest bearer token unless --allow-unauthenticated-ingest is set):
+export LOCAL_AI_DASHBOARD_TOKEN="replace-with-strong-token"
+local-ai-dashboard --mode hub --host 0.0.0.0 --port 8420 --db /data/hub.db
+```
+
+Or via Docker / Kubernetes using the included [Dockerfile](Dockerfile):
+
+```bash
+docker build -t local-ai-dashboard .
+docker run -d --name local-ai-dashboard \
+  -p 8420:8420 \
+  -v local-ai-hub-data:/data \
+  -e LOCAL_AI_DASHBOARD_TOKEN="replace-with-strong-token" \
+  local-ai-dashboard
+```
+
+On each workstation, add a `"dashboard"` block in `~/.config/local-ai-orchestrator/config.json` (or `LOCAL_AI_DASHBOARD_PUSH_URL` + `LOCAL_AI_DASHBOARD_TOKEN` / `LOCAL_AI_DASHBOARD_TOKEN_FILE`):
+
+```json
+"dashboard": {
+  "host_id": "workstation-a",
+  "push_url": "http://192.0.2.10:8420",
+  "token_file": "~/.config/local-ai-orchestrator/dashboard.env",
+  "metadata_only": false
+}
+```
+
+Set `"metadata_only": true` on sensitive workstations to push only status, timing, and token/turn metrics while keeping prompts and transcripts strictly local.
+
+In Home Manager, you can also enable the local dashboard user service and push settings under `programs.local-ai-orchestrator.dashboard`:
+
+```nix
+programs.local-ai-orchestrator.dashboard = {
+  hostId = "workstation-a";
+  pushUrl = "http://192.0.2.10:8420";
+  tokenFile = "~/.config/local-ai-orchestrator/dashboard.env";
+  localService.enable = true;
+};
+```
+
 ## Running Tests
 
 ```bash

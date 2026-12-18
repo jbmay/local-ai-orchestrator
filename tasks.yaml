@@ -10,7 +10,7 @@ tasks:
     actions:
       - cmd: python3 -m py_compile src/*.py tests/*.py
       - cmd: bash -n scripts/install.sh bin/agy-delegate
-      - cmd: sh -n bin/local-ai-mcp bin/local-ai-wake bin/local-ai-worker bin/local-ai-sdk-install
+      - cmd: sh -n bin/local-ai-mcp bin/local-ai-wake bin/local-ai-worker bin/local-ai-dashboard bin/local-ai-sdk-install
 
   - name: test
     description: Run all Python unit tests
