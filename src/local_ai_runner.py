@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -27,6 +28,8 @@ from local_ai_config import (
     default_pi_scout_skill_path,
     default_sdk_venv_path,
     http_get_json,
+    orchestrator_depth,
+    repo_root,
     sanitize_output,
 )
 
@@ -157,6 +160,36 @@ WORKER_CMD_DENY_PATTERNS = (
     "*rm -rf /*",
 )
 
+ORCHESTRATED_CMD_DENY_PATTERNS = (
+    "agy-delegate*",
+    "*&&*agy-delegate*",
+    "*;*agy-delegate*",
+    "local-ai-orchestrate*",
+    "*&&*local-ai-orchestrate*",
+    "*;*local-ai-orchestrate*",
+)
+
+
+def resolve_mcp_command() -> list[str]:
+    which_bin = shutil.which("local-ai-mcp")
+    if which_bin:
+        return [which_bin]
+    return [sys.executable, str(repo_root() / "src" / "local_ai_mcp.py")]
+
+
+def _build_subprocess_env(
+    *,
+    extra_env: dict[str, str] | None = None,
+    is_orchestrator: bool = False,
+) -> dict[str, str]:
+    env = _clean_subprocess_env()
+    if extra_env:
+        for k, v in extra_env.items():
+            env[str(k)] = str(v)
+    if not is_orchestrator:
+        env["LOCAL_AI_ORCHESTRATOR_DEPTH"] = str(max(2, orchestrator_depth() + 1))
+    return env
+
 
 def resolve_backend(
     raw_backend: Any,
@@ -260,6 +293,7 @@ def probe_endpoint(
         "api": endpoint.api,
         "description": endpoint.description,
         "mutually_exclusive_models": endpoint.mutually_exclusive_models,
+        "contention_factor": endpoint.contention_factor,
         "wake_configured": endpoint.wake is not None,
         "wake_type": endpoint.wake.type if endpoint.wake else None,
         "reachable": ok_models or ok_running,
@@ -789,7 +823,7 @@ def _run_managed_subprocess(
     cmd: list[str],
     cwd: Path,
     env: dict[str, str],
-    timeout_seconds: int,
+    timeout_seconds: int | None,
     max_output_chars: int,
     parser: Callable[[str], tuple[str, dict[str, int | None]]],
     role_name: str,
@@ -871,7 +905,10 @@ def _run_managed_subprocess(
         t_out.start()
         t_err.start()
 
-        proc.wait(timeout=timeout_seconds)
+        if timeout_seconds is not None and timeout_seconds > 0:
+            proc.wait(timeout=timeout_seconds)
+        else:
+            proc.wait()
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
 
@@ -919,12 +956,20 @@ def _run_managed_subprocess(
             t_out.join(timeout=1.0)
         if t_err is not None:
             t_err.join(timeout=1.0)
+        raw_stdout = "".join(stdout_lines)
+        partial_text, partial_metrics = parser(raw_stdout) if raw_stdout else ("", _empty_metrics())
+        notice = f"Timed out after {timeout_seconds}s running role '{role_name}' on {runner_name}."
+        combined_out = (
+            f"{notice}\n\n{sanitize_output(partial_text, max_output_chars)}"
+            if partial_text
+            else notice
+        )
         return {
             "ok": False,
             "exit_code": 124,
             "duration_s": duration,
-            "metrics": _empty_metrics(),
-            "output": f"Timed out after {timeout_seconds}s running role '{role_name}' on {runner_name}.",
+            "metrics": partial_metrics,
+            "output": sanitize_output(combined_out, max_output_chars),
         }
     except Exception as exc:  # noqa: BLE001
         duration = round(time.monotonic() - started, 2)
@@ -945,12 +990,16 @@ def run_opencode(
     prompt: str,
     cwd: Path,
     effort: str,
-    timeout_seconds: int,
+    timeout_seconds: int | None,
     max_output_chars: int = 12000,
     provider_timeout_seconds: int = 3600,
     cancel_event: threading.Event | None = None,
     on_process_start: Callable[[int | None, Callable[[], None]], None] | None = None,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    extra_env: dict[str, str] | None = None,
+    opencode_extra_config: dict[str, Any] | None = None,
+    raw_prompt: bool = False,
+    is_orchestrator: bool = False,
 ) -> dict[str, Any]:
     if effort not in EFFORT_LEVELS:
         return {
@@ -969,7 +1018,7 @@ def run_opencode(
             "output": "OpenCode CLI ('opencode') was not found in PATH.",
         }
 
-    env = _clean_subprocess_env()
+    env = _build_subprocess_env(extra_env=extra_env, is_orchestrator=is_orchestrator)
     existing_cfg: dict[str, Any] = {}
     raw_existing = env.get("OPENCODE_CONFIG_CONTENT", "").strip()
     if raw_existing:
@@ -987,8 +1036,11 @@ def run_opencode(
         provider_timeout_seconds=provider_timeout_seconds,
     )
     merged_cfg = _deep_merge_dicts(existing_cfg, overlay)
+    if opencode_extra_config:
+        merged_cfg = _deep_merge_dicts(merged_cfg, opencode_extra_config)
     env["OPENCODE_CONFIG_CONTENT"] = json.dumps(merged_cfg, separators=(",", ":"))
 
+    final_prompt = prompt.strip() if raw_prompt else format_worker_prompt(prompt, is_scout=role.is_scout)
     cmd = [
         "opencode",
         "run",
@@ -999,7 +1051,7 @@ def run_opencode(
         "--format",
         "json",
         "--",
-        format_worker_prompt(prompt, is_scout=role.is_scout),
+        final_prompt,
     ]
 
     return _run_managed_subprocess(
@@ -1066,11 +1118,14 @@ def run_pi(
     prompt: str,
     cwd: Path,
     effort: str,
-    timeout_seconds: int,
+    timeout_seconds: int | None,
     max_output_chars: int = 12000,
     cancel_event: threading.Event | None = None,
     on_process_start: Callable[[int | None, Callable[[], None]], None] | None = None,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    extra_env: dict[str, str] | None = None,
+    raw_prompt: bool = False,
+    is_orchestrator: bool = False,
 ) -> dict[str, Any]:
     if effort not in EFFORT_LEVELS:
         return {
@@ -1089,7 +1144,7 @@ def run_pi(
             "output": "Pi CLI ('pi') was not found in PATH.",
         }
 
-    env = _clean_subprocess_env()
+    env = _build_subprocess_env(extra_env=extra_env, is_orchestrator=is_orchestrator)
     default_agent_dir = Path(
         env.get("PI_CODING_AGENT_DIR", str(Path.home() / ".pi" / "agent"))
     ).expanduser()
@@ -1133,7 +1188,8 @@ def run_pi(
         pi_scout_skill = default_pi_scout_skill_path()
         if role.is_scout and pi_scout_skill.is_file():
             cmd.extend(["--skill", str(pi_scout_skill)])
-        cmd.extend(["--", format_worker_prompt(prompt, is_scout=role.is_scout)])
+        final_prompt = prompt.strip() if raw_prompt else format_worker_prompt(prompt, is_scout=role.is_scout)
+        cmd.extend(["--", final_prompt])
 
         return _run_managed_subprocess(
             runner_name="pi",
@@ -1186,13 +1242,17 @@ def validate_scout_command(command: str) -> str | None:
     return None
 
 
-def validate_worker_command(command: str) -> str | None:
+def validate_worker_command(command: str, *, is_orchestrator: bool = False) -> str | None:
     stripped = command.strip()
     if not stripped:
         return "Empty command is not allowed."
     for pat in WORKER_CMD_DENY_PATTERNS:
         if fnmatch.fnmatch(stripped, pat):
             return f"Blocked by worker safety policy ({pat!r})."
+    if is_orchestrator or orchestrator_depth() >= 1:
+        for pat in ORCHESTRATED_CMD_DENY_PATTERNS:
+            if fnmatch.fnmatch(stripped, pat):
+                return f"Blocked by orchestrator safety policy ({pat!r})."
     return None
 
 
@@ -1200,6 +1260,8 @@ def _build_sdk_tools(
     root: Path,
     is_scout: bool,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    extra_env: dict[str, str] | None = None,
+    is_orchestrator: bool = False,
 ) -> list[Any]:
     """Build thread-safe tools that resolve all paths/commands explicitly against ``root``."""
 
@@ -1393,10 +1455,10 @@ def _build_sdk_tools(
     def run_command(command: str, timeout_seconds: int = 120) -> str:
         """Run a build, test, or inspection shell command in the task working directory."""
         def _run() -> str:
-            violation = validate_worker_command(command)
+            violation = validate_worker_command(command, is_orchestrator=is_orchestrator)
             if violation:
                 return f"Denied: {violation}"
-            timeout = max(5, min(int(timeout_seconds), 300))
+            timeout = max(5, min(int(timeout_seconds), 3600 if is_orchestrator else 300))
             try:
                 proc = subprocess.run(
                     ["bash", "-lc", command],
@@ -1405,7 +1467,7 @@ def _build_sdk_tools(
                     capture_output=True,
                     text=True,
                     timeout=timeout,
-                    env=_clean_subprocess_env(),
+                    env=_build_subprocess_env(extra_env=extra_env, is_orchestrator=is_orchestrator),
                     check=False,
                 )
                 out = "\n".join(
@@ -1433,11 +1495,14 @@ def run_sdk(
     prompt: str,
     cwd: Path,
     effort: str,
-    timeout_seconds: int,
+    timeout_seconds: int | None,
     max_output_chars: int = 12000,
     cancel_event: threading.Event | None = None,
     on_process_start: Callable[[int | None, Callable[[], None]], None] | None = None,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    extra_env: dict[str, str] | None = None,
+    raw_prompt: bool = False,
+    is_orchestrator: bool = False,
 ) -> dict[str, Any]:
     if effort not in EFFORT_LEVELS:
         return {
@@ -1480,14 +1545,20 @@ def run_sdk(
         }
 
     root = cwd.resolve()
-    tools = _build_sdk_tools(root, is_scout=role.is_scout, on_event=on_event)
+    tools = _build_sdk_tools(
+        root,
+        is_scout=role.is_scout,
+        on_event=on_event,
+        extra_env=extra_env,
+        is_orchestrator=is_orchestrator,
+    )
     system_instructions = (
         f"{role.system_instructions}\n\n"
         f"Working directory: {root}\n"
         f"Reasoning effort target: {effort}\n"
         "All relative paths passed to tools resolve against the working directory above."
     )
-    formatted_prompt = format_worker_prompt(prompt, is_scout=role.is_scout)
+    formatted_prompt = prompt.strip() if raw_prompt else format_worker_prompt(prompt, is_scout=role.is_scout)
 
     save_dir = tempfile.mkdtemp(prefix="local-ai-sdk-")
     started = time.monotonic()
@@ -1565,7 +1636,12 @@ def run_sdk(
             return text, metrics
 
     try:
-        raw_text, metrics = asyncio.run(asyncio.wait_for(_execute(), timeout=float(timeout_seconds)))
+        coro = (
+            asyncio.wait_for(_execute(), timeout=float(timeout_seconds))
+            if (timeout_seconds is not None and timeout_seconds > 0)
+            else _execute()
+        )
+        raw_text, metrics = asyncio.run(coro)
         duration = round(time.monotonic() - started, 2)
         output = sanitize_output(raw_text or "(no output)", max_output_chars)
         return {"ok": True, "exit_code": 0, "duration_s": duration, "metrics": metrics, "output": output}
@@ -1608,12 +1684,16 @@ def run_worker_backend(
     prompt: str,
     cwd: Path,
     effort: str,
-    timeout_seconds: int,
+    timeout_seconds: int | None,
     max_output_chars: int = 12000,
     provider_timeout_seconds: int = 3600,
     cancel_event: threading.Event | None = None,
     on_process_start: Callable[[int | None, Callable[[], None]], None] | None = None,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    extra_env: dict[str, str] | None = None,
+    opencode_extra_config: dict[str, Any] | None = None,
+    raw_prompt: bool = False,
+    is_orchestrator: bool = False,
 ) -> dict[str, Any]:
     if backend == "opencode":
         return run_opencode(
@@ -1628,6 +1708,10 @@ def run_worker_backend(
             cancel_event=cancel_event,
             on_process_start=on_process_start,
             on_event=on_event,
+            extra_env=extra_env,
+            opencode_extra_config=opencode_extra_config,
+            raw_prompt=raw_prompt,
+            is_orchestrator=is_orchestrator,
         )
     if backend == "pi":
         return run_pi(
@@ -1641,6 +1725,9 @@ def run_worker_backend(
             cancel_event=cancel_event,
             on_process_start=on_process_start,
             on_event=on_event,
+            extra_env=extra_env,
+            raw_prompt=raw_prompt,
+            is_orchestrator=is_orchestrator,
         )
     if backend == "sdk":
         return run_sdk(
@@ -1654,6 +1741,9 @@ def run_worker_backend(
             cancel_event=cancel_event,
             on_process_start=on_process_start,
             on_event=on_event,
+            extra_env=extra_env,
+            raw_prompt=raw_prompt,
+            is_orchestrator=is_orchestrator,
         )
     return {
         "ok": False,

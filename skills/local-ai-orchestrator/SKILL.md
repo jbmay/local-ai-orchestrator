@@ -9,9 +9,9 @@ Use this runbook to delegate bounded reconnaissance and implementation work acro
 
 ## 1. MCP Tools (`local-ai-workers`)
 
-- `local_ai_status()`: Inspects configured endpoints (reachability, API type, `mutually_exclusive_models`, live loaded models, wake capability), configured roles (`mode`, `endpoint`, `model`, `max_concurrency`, `context_window`), configured timeouts, available sub-agent backends (`opencode`, `pi`, `sdk`), and `sessions` (`active` running workers and `recent` finished workers with output previews and metrics).
+- `local_ai_status()`: Inspects configured endpoints (reachability, API type, `mutually_exclusive_models`, `contention_factor`, live loaded models, wake capability), configured roles (`mode`, `endpoint`, `model`, `max_concurrency`, `context_window`, `observed_perf` EWMA stats), configured timeouts, available sub-agent backends (`opencode`, `pi`, `sdk`), and `sessions` (`active` running workers and `recent` finished workers with output previews and metrics).
 - `run_worker(role, prompt, cwd?, backend?, reasoning_effort?, wake?, timeout_seconds?)`: Runs a single scoped worker or read-only scout for any configured `role`. Automatically wakes the endpoint (when `wake: true` and configured) and pre-warms the model (for `llama-swap` endpoints).
-- `run_parallel_workers(role, tasks, backend?, max_concurrency?, wake?, timeout_seconds?)`: Wakes (if configured) and pre-warms `role`'s model once, then runs a homogeneous parallel batch of disjoint tasks up to `role.max_concurrency`. Each task is `{id?, prompt, cwd?, backend?, reasoning_effort?}`.
+- `run_parallel_workers(role? | roles?, tasks, role_concurrency?, backend?, max_concurrency?, wake?, timeout_seconds?)`: Wakes and pre-warms all target `(endpoint, model)` pairs concurrently, then drives a shared work-stealing pool across endpoints with Earliest-Finish-Time (EFT) slot admission, Longest-Processing-Time-First (`weight`) ordering, and intra-wave `depends_on` DAG scheduling. Each task is `{id?, prompt, cwd?, backend?, reasoning_effort?, weight?, depends_on?}`.
 - `wake_endpoint(endpoint, action?)`: `"ensure"` (wake an offline endpoint via UpSnap or custom command and wait for `/v1/models`) or `"status"`.
 - `worker_session(action, session_id?, wait_seconds?, limit?)`: `"list"` active/orphaned/recent SQLite-backed sessions, `"attach"` to reconnect and wait for a worker's full output and token/turn metrics (or retrieve finished output after a disconnect), or `"cancel"` to terminate a running or orphaned worker process.
 
@@ -28,16 +28,25 @@ Each tool accepts an optional `backend` parameter (defaults to `default_backend`
 - `local-ai-worker --status`
 - `local-ai-worker --list-roles`
 - `local-ai-worker <role> [--dir DIR] [--effort low|medium|high] [--backend opencode|pi|sdk] [--no-wake] [--] PROMPT`
+- `local-ai-wave <role[,role2[:slots]...]> --tasks-file <tasks.json|-> [--max-concurrency N] [--backend ...] [--timeout SECONDS]`
+- `local-ai-orchestrate --orchestrator <role> --workers <r1[:slots],r2[:slots]> [--dir DIR] [--spec-file PATH] [--ambiguity-policy decide|block] [--decisions-file PATH] [--checkpoint-file PATH] [--max-steps 100] [--timeout 0] [--] [PROMPT]`
 - `local-ai-wake {ensure|status|list-devices|init-env} [ENDPOINT]`
 
-## 4. Model-Homogeneous Wave Pattern
+## 4. Async Milestone Handoff (`agy` -> `local-ai-orchestrate`)
+
+When `agy` has finished planning a milestone doc (e.g. `docs/milestone-1.md`):
+1. Call `local_ai_status` to inspect active endpoints and roles.
+2. Launch `local-ai-orchestrate` via backgrounded `run_command` (`WaitMsBeforeAsync: 500`), passing `--orchestrator`, `--workers`, `--spec-file`, and optional `--checkpoint-file` / `--decisions-file`, then **stop calling tools** to wait reactively at 0 tokens until the system wakes `agy` with the completion report.
+3. `local-ai-orchestrate` automatically caps shared `(endpoint, model)` worker concurrency (`max(1, max_concurrency - 1)` unless overridden via `role:N`), blocks `mutually_exclusive_models` thrashing upfront, and defaults to `--timeout 0` (bounded by `--max-steps 100` and manual dashboard Cancel).
+
+## 5. Model-Homogeneous Wave Pattern
 
 1. **Discover topology**: Call `local_ai_status` if you have not checked the active endpoints and roles in this session.
 2. **Wave 1 — Read-only reconnaissance**: Dispatch all read-only scout investigations first on your scout role(s). If you also have an edit role on a *separate* endpoint, it may run concurrently without disturbing the scout host.
-3. **Wave 2 — Parallel implementation**: Once reconnaissance is complete, assign strictly disjoint file ownership and dispatch a single `run_parallel_workers` wave on your parallel edit role.
+3. **Wave 2 — Heterogeneous Parallel Implementation**: Once reconnaissance is complete, assign strictly disjoint file ownership and submit all tasks (plus `weight: "heavy"|"normal"|"light"` hints and any intra-wave `depends_on` follow-ups) into a single `run_parallel_workers(roles=[<fast-gpu-role>, <multi-slot-role>], tasks=[...])` call instead of splitting separate sequential tool calls per host. The EFT work-stealing scheduler automatically prioritizes the fastest idle endpoint and prevents slower slots from starving fast accelerators at wave tails.
 4. **Targeted iteration**: Route fast single-stream edit/test loops to your fastest dedicated edit role, keeping file reads sized to its configured `context_window`.
 
-## 5. Wake-on-LAN Setup (Optional)
+## 6. Wake-on-LAN Setup (Optional)
 
 Endpoints with `"wake": {"type": "upsnap", ...}` load credentials from a mode-`0600` env file outside version control (default `~/.config/local-ai-orchestrator/upsnap.env`):
 

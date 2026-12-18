@@ -83,6 +83,33 @@
             '';
           };
 
+          local-ai-wave = pkgs.writeShellApplication {
+            name = "local-ai-wave";
+            runtimeInputs = commonInputs;
+            text = ''
+              export LOCAL_AI_PI_SCOUT_SKILL="''${LOCAL_AI_PI_SCOUT_SKILL:-${piScoutSkill}}"
+              ${sdkEnvSetup}
+              export PYTHONPATH="${srcDir}''${PYTHONPATH:+:$PYTHONPATH}"
+              exec python3 ${srcDir}/local_ai_wave.py "$@"
+            '';
+          };
+
+          local-ai-orchestrate = pkgs.writeShellApplication {
+            name = "local-ai-orchestrate";
+            runtimeInputs = commonInputs ++ [
+              pkgs.git
+              local-ai-mcp
+              local-ai-worker
+              local-ai-wave
+            ];
+            text = ''
+              export LOCAL_AI_PI_SCOUT_SKILL="''${LOCAL_AI_PI_SCOUT_SKILL:-${piScoutSkill}}"
+              ${sdkEnvSetup}
+              export PYTHONPATH="${srcDir}''${PYTHONPATH:+:$PYTHONPATH}"
+              exec python3 ${srcDir}/local_ai_orchestrate.py "$@"
+            '';
+          };
+
           local-ai-dashboard = pkgs.writeShellApplication {
             name = "local-ai-dashboard";
             runtimeInputs = [
@@ -131,6 +158,8 @@
               local-ai-mcp
               local-ai-wake
               local-ai-worker
+              local-ai-wave
+              local-ai-orchestrate
               local-ai-dashboard
               local-ai-sdk-install
               agy-delegate
@@ -142,6 +171,8 @@
             local-ai-mcp
             local-ai-wake
             local-ai-worker
+            local-ai-wave
+            local-ai-orchestrate
             local-ai-dashboard
             local-ai-sdk-install
             agy-delegate

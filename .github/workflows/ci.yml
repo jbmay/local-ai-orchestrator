@@ -37,6 +37,8 @@ jobs:
       - name: CLI smoke checks
         run: |
           ./bin/local-ai-worker --version
+          ./bin/local-ai-wave --version
+          ./bin/local-ai-orchestrate --version
           ./bin/local-ai-dashboard --version
           ./bin/local-ai-worker --config examples/config.single-host.json --list-roles
           ./bin/local-ai-worker --config examples/config.dual-host-wol.json --list-roles
@@ -54,7 +56,7 @@ jobs:
       - name: Check shell script syntax
         run: |
           bash -n scripts/install.sh bin/agy-delegate
-          sh -n bin/local-ai-mcp bin/local-ai-wake bin/local-ai-worker bin/local-ai-dashboard bin/local-ai-sdk-install
+          sh -n bin/local-ai-mcp bin/local-ai-wake bin/local-ai-worker bin/local-ai-wave bin/local-ai-orchestrate bin/local-ai-dashboard bin/local-ai-sdk-install
 
       - name: Build release archives and verify checksums
         run: |
@@ -96,6 +98,8 @@ jobs:
           mkdir -p "$HOME"
           "$tmp_root/local-ai-orchestrator-v0.0.0-ci/scripts/install.sh"
           "$LOCAL_AI_BIN_DIR/local-ai-worker" --version
+          "$LOCAL_AI_BIN_DIR/local-ai-wave" --version
+          "$LOCAL_AI_BIN_DIR/local-ai-orchestrate" --version
           "$LOCAL_AI_BIN_DIR/local-ai-dashboard" --version
           "$LOCAL_AI_BIN_DIR/local-ai-worker" --list-roles
           jq empty "$GEMINI_CONFIG_DIR/mcp_config.json"

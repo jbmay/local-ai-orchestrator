@@ -14,11 +14,8 @@ Exposes four hardware-agnostic MCP tools:
 from __future__ import annotations
 
 import atexit
-import concurrent.futures
 import json
 import logging
-import os
-import secrets
 import sys
 import threading
 import time
@@ -28,8 +25,12 @@ from typing import Any
 from local_ai_config import (
     BACKENDS,
     EFFORT_LEVELS,
+    TASK_WEIGHTS,
     OrchestratorConfig,
     __version__,
+    allowed_roles_from_env,
+    check_role_dispatch_policy,
+    effective_role_concurrency,
     load_config,
     sanitize_output,
 )
@@ -42,6 +43,7 @@ from local_ai_runner import (
 )
 from local_ai_sessions import SessionStore
 from local_ai_wake import endpoint_wake_status, ensure_endpoint_awake
+from local_ai_wave import execute_parallel_wave, format_metrics_summary
 
 # Dedicated stream and lock for MCP JSON-RPC stdout framing so in-process SDK
 # code and concurrent request threads cannot corrupt stdout.
@@ -113,10 +115,13 @@ def build_tools_schema(cfg: OrchestratorConfig) -> list[dict[str, Any]]:
         "description": f"Sub-agent execution backend (defaults to config/LOCAL_AI_BACKEND, currently '{cfg.default_backend}').",
     }
 
-    role_names = sorted(cfg.roles)
+    allowed = allowed_roles_from_env()
+    role_names = [
+        name for name in sorted(cfg.roles) if allowed is None or name in allowed
+    ]
     role_summary = (
         "; ".join(
-            f"{r.name} ({r.mode}, endpoint={r.endpoint}, model={r.model}, max_concurrency={r.max_concurrency})"
+            f"{r.name} ({r.mode}, endpoint={r.endpoint}, model={r.model}, max_concurrency={effective_role_concurrency(r)})"
             for r in (cfg.roles[name] for name in role_names)
         )
         if role_names
@@ -209,8 +214,9 @@ def build_tools_schema(cfg: OrchestratorConfig) -> list[dict[str, Any]]:
         {
             "name": "run_parallel_workers",
             "description": (
-                "Wake (if configured) and pre-warm a role's model once, then execute a model-homogeneous "
-                "parallel wave of disjoint tasks up to the role's configured max_concurrency. "
+                "Wake and pre-warm one or more roles across endpoints concurrently, then execute a shared "
+                "work-stealing wave of disjoint tasks (with EFT speed-aware slot admission and intra-wave depends_on DAGs). "
+                "Pass 'roles' (or single 'role') to saturate heterogeneous endpoints from a single MCP call. "
                 "Note: a client-side MCP timeout or disconnect does NOT cancel in-flight server-side workers; "
                 "always call local_ai_status or worker_session(action='list'|'attach'|'cancel') "
                 "(and check git status) before spawning replacement workers on overlapping files."
@@ -219,14 +225,28 @@ def build_tools_schema(cfg: OrchestratorConfig) -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "role": role_prop,
+                    "roles": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": role_prop,
+                        "description": (
+                            "Heterogeneous pool of worker roles across distinct endpoints (or same model on one endpoint) "
+                            "driven concurrently from a shared work-stealing queue."
+                        ),
+                    },
+                    "role_concurrency": {
+                        "type": "object",
+                        "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 32},
+                        "description": "Optional per-role concurrency caps (clamped to each role's configured max_concurrency).",
+                    },
                     "tasks": {
                         "type": "array",
                         "minItems": 1,
-                        "description": "Disjoint tasks to execute in parallel.",
+                        "description": "Disjoint tasks (and optional intra-wave depends_on DAG) to execute in parallel.",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": {"type": "string", "description": "Short task identifier."},
+                                "id": {"type": "string", "description": "Short unique task identifier (required when referenced by depends_on)."},
                                 "prompt": {
                                     "type": "string",
                                     "description": "Bounded task prompt naming owned files and verification commands.",
@@ -236,6 +256,17 @@ def build_tools_schema(cfg: OrchestratorConfig) -> list[dict[str, Any]]:
                                 "reasoning_effort": {
                                     "type": "string",
                                     "enum": list(EFFORT_LEVELS),
+                                },
+                                "weight": {
+                                    "type": "string",
+                                    "enum": list(TASK_WEIGHTS),
+                                    "default": "normal",
+                                    "description": "Relative size hint ('heavy', 'normal', 'light') for Longest-Processing-Time-First scheduling.",
+                                },
+                                "depends_on": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "Optional list of sibling task IDs in this wave that must succeed before this task enters the queue.",
                                 },
                             },
                             "required": ["prompt"],
@@ -247,7 +278,7 @@ def build_tools_schema(cfg: OrchestratorConfig) -> list[dict[str, Any]]:
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 32,
-                        "description": "Optional concurrency cap (clamped to the role's configured max_concurrency).",
+                        "description": "Optional concurrency cap (clamped to the role's configured max_concurrency, or total pool slots).",
                     },
                     "wake": {
                         "type": "boolean",
@@ -265,7 +296,7 @@ def build_tools_schema(cfg: OrchestratorConfig) -> list[dict[str, Any]]:
                         ),
                     },
                 },
-                "required": ["role", "tasks"],
+                "required": ["tasks"],
                 "additionalProperties": False,
             },
         },
@@ -327,61 +358,6 @@ def build_tools_schema(cfg: OrchestratorConfig) -> list[dict[str, Any]]:
     ]
 
 
-def format_metrics_summary(metrics: dict[str, Any] | None) -> str:
-    if not isinstance(metrics, dict):
-        return ""
-    parts: list[str] = []
-    turns = metrics.get("turns")
-    if isinstance(turns, int):
-        parts.append(f"turns={turns}")
-    tool_calls = metrics.get("tool_calls")
-    if isinstance(tool_calls, int):
-        parts.append(f"tools={tool_calls}")
-    total_tokens = metrics.get("total_tokens")
-    in_tok = metrics.get("input_tokens")
-    out_tok = metrics.get("output_tokens")
-    think_tok = metrics.get("reasoning_tokens")
-    cached_tok = metrics.get("cached_tokens")
-    breakdown: list[str] = []
-    if isinstance(in_tok, int):
-        breakdown.append(f"in={in_tok}")
-    if isinstance(out_tok, int):
-        breakdown.append(f"out={out_tok}")
-    if isinstance(think_tok, int) and think_tok > 0:
-        breakdown.append(f"think={think_tok}")
-    if isinstance(cached_tok, int) and cached_tok > 0:
-        breakdown.append(f"cached={cached_tok}")
-    if isinstance(total_tokens, int):
-        tok_str = f"tokens={total_tokens}"
-        if breakdown:
-            tok_str += f" ({', '.join(breakdown)})"
-        parts.append(tok_str)
-    elif breakdown:
-        parts.append(f"tokens=({', '.join(breakdown)})")
-    return " | ".join(parts)
-
-
-def _aggregate_metrics(results: list[dict[str, Any]]) -> dict[str, int | None]:
-    agg: dict[str, int | None] = {
-        "turns": None,
-        "tool_calls": None,
-        "input_tokens": None,
-        "output_tokens": None,
-        "reasoning_tokens": None,
-        "cached_tokens": None,
-        "total_tokens": None,
-    }
-    for item in results:
-        m = item.get("metrics")
-        if not isinstance(m, dict):
-            continue
-        for key in agg:
-            val = m.get(key)
-            if isinstance(val, int):
-                agg[key] = val if agg[key] is None else agg[key] + val
-    return agg
-
-
 def _format_worker_header(
     *,
     role_name: str,
@@ -407,7 +383,33 @@ def _format_worker_header(
 
 def tool_local_ai_status(cfg: OrchestratorConfig, _args: dict[str, Any]) -> tuple[bool, str]:
     report = build_status_report(cfg)
+    allowed = allowed_roles_from_env()
+    if allowed is not None and isinstance(report.get("roles"), dict):
+        report["roles"] = {
+            r_name: {
+                **r_info,
+                "max_concurrency": effective_role_concurrency(cfg.roles[r_name]),
+            }
+            for r_name, r_info in report["roles"].items()
+            if r_name in allowed and r_name in cfg.roles
+        }
     store = get_session_store(cfg)
+    roles_dict = report.get("roles")
+    if isinstance(roles_dict, dict) and roles_dict:
+        contention_by_role = {
+            r_name: cfg.endpoints[cfg.roles[r_name].endpoint].contention_factor
+            for r_name in roles_dict
+            if r_name in cfg.roles and cfg.roles[r_name].endpoint in cfg.endpoints
+        }
+        perf_stats = store.get_role_perf_stats(
+            list(roles_dict.keys()),
+            contention_by_role=contention_by_role,
+        )
+        for r_name, r_info in roles_dict.items():
+            if isinstance(r_info, dict):
+                r_info["observed_perf"] = perf_stats.get(
+                    r_name, {"samples": 0, "ewma_duration_s": None, "ewma_tok_s": None}
+                )
     store.report_endpoints(report["endpoints"])
     report["sessions"] = store.snapshot()
     return cfg.load_error is None, json.dumps(report, indent=2)
@@ -420,6 +422,10 @@ def tool_run_worker(cfg: OrchestratorConfig, args: dict[str, Any]) -> tuple[bool
     prompt = args.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return False, "Missing required non-empty 'prompt' argument."
+
+    policy_err = check_role_dispatch_policy(role_name.strip())
+    if policy_err:
+        return False, policy_err
 
     role, endpoint, role_err = cfg.get_role(role_name.strip())
     if role_err or role is None or endpoint is None:
@@ -551,193 +557,47 @@ def tool_run_worker(cfg: OrchestratorConfig, args: dict[str, Any]) -> tuple[bool
 
 def tool_run_parallel_workers(cfg: OrchestratorConfig, args: dict[str, Any]) -> tuple[bool, str]:
     role_name = args.get("role")
-    if not isinstance(role_name, str) or not role_name.strip():
-        return False, "Missing required non-empty 'role' argument."
+    roles_arg = args.get("roles")
+    if role_name is not None and not isinstance(role_name, str):
+        return False, "'role' must be a string."
+    if roles_arg is not None and (not isinstance(roles_arg, list) or not all(isinstance(r, str) for r in roles_arg)):
+        return False, "'roles' must be a non-empty array of role strings."
+
+    has_role = isinstance(role_name, str) and bool(role_name.strip())
+    has_roles = isinstance(roles_arg, list) and any(r.strip() for r in roles_arg)
+    if not has_role and not has_roles:
+        return False, "Missing required non-empty 'role' or 'roles' argument."
+
     tasks = args.get("tasks")
     if not isinstance(tasks, list) or not tasks:
         return False, "Missing required non-empty 'tasks' array."
 
-    role, endpoint, role_err = cfg.get_role(role_name.strip())
-    if role_err or role is None or endpoint is None:
-        return False, role_err or "Invalid role."
+    raw_role_conc = args.get("role_concurrency")
+    role_concurrency: dict[str, int] | None = None
+    if raw_role_conc is not None:
+        if not isinstance(raw_role_conc, dict):
+            return False, "'role_concurrency' must be an object mapping role names to positive integers."
+        role_concurrency = {}
+        for k, v in raw_role_conc.items():
+            if not isinstance(k, str) or isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                return False, f"Invalid role_concurrency entry {k!r}: {v!r}; expected positive integer."
+            role_concurrency[k.strip()] = v
 
-    wave_backend, backend_err = resolve_backend(args.get("backend"), default=cfg.default_backend)
-    if backend_err or wave_backend is None:
-        return False, backend_err or "Invalid backend."
-
-    requested_conc = int(args.get("max_concurrency", role.max_concurrency))
-    max_concurrency = max(1, min(requested_conc, role.max_concurrency))
-    wake = bool(args.get("wake", True))
-    default_timeout = role.timeout_seconds or cfg.default_timeout_seconds
+    raw_conc = args.get("max_concurrency")
     raw_timeout = args.get("timeout_seconds")
-    timeout_seconds = max(
-        30,
-        min(int(raw_timeout) if raw_timeout is not None else default_timeout, cfg.max_timeout_seconds),
+    return execute_parallel_wave(
+        cfg,
+        get_session_store(cfg),
+        role_name=role_name.strip() if isinstance(role_name, str) else None,
+        role_names=roles_arg,
+        tasks=tasks,
+        backend=args.get("backend"),
+        max_concurrency=int(raw_conc) if raw_conc is not None else None,
+        role_concurrency=role_concurrency,
+        wake=bool(args.get("wake", True)),
+        timeout_seconds=int(raw_timeout) if raw_timeout is not None else None,
+        tool_name="run_parallel_workers",
     )
-
-    validated: list[dict[str, Any]] = []
-    for idx, task in enumerate(tasks):
-        if not isinstance(task, dict):
-            return False, f"Task at index {idx} must be an object."
-        task_id = str(task.get("id") or f"task-{idx + 1}")
-        prompt = task.get("prompt")
-        if not isinstance(prompt, str) or not prompt.strip():
-            return False, f"Task '{task_id}' is missing a non-empty 'prompt'."
-        cwd, cwd_err = resolve_cwd(task.get("cwd"))
-        if cwd_err or cwd is None:
-            return False, f"Task '{task_id}': {cwd_err}"
-        effort = str(task.get("reasoning_effort") or role.default_effort)
-        if effort not in EFFORT_LEVELS:
-            return False, f"Task '{task_id}': invalid reasoning_effort '{effort}'."
-        task_backend, task_backend_err = resolve_backend(
-            task.get("backend"),
-            default=cfg.default_backend,
-            fallback=wave_backend,
-        )
-        if task_backend_err or task_backend is None:
-            return False, f"Task '{task_id}': {task_backend_err}"
-        validated.append(
-            {
-                "idx": idx,
-                "id": task_id,
-                "prompt": prompt,
-                "cwd": cwd,
-                "effort": effort,
-                "backend": task_backend,
-            }
-        )
-
-    store = get_session_store(cfg)
-    wave_started = time.monotonic()
-    wave_id = f"wave-{os.getpid()}-{secrets.token_hex(3)}"
-    for item in validated:
-        sid, handle = store.register(
-            tool="run_parallel_workers",
-            role=role,
-            endpoint=endpoint,
-            backend=item["backend"],
-            cwd=item["cwd"],
-            prompt=item["prompt"],
-            effort=item["effort"],
-            task_id=item["id"],
-            phase="starting",
-            wave_id=wave_id,
-        )
-        item["session_id"] = sid
-        item["handle"] = handle
-
-    def _finish_remaining(message: str) -> None:
-        elapsed = round(time.monotonic() - wave_started, 2)
-        for item in validated:
-            store.finish(
-                item["session_id"],
-                ok=False,
-                exit_code=1,
-                duration_s=elapsed,
-                output=message,
-            )
-
-    try:
-        if wake and endpoint.wake is not None:
-            for item in validated:
-                store.update_phase(item["session_id"], "waking")
-            wake_ok, wake_msg = ensure_endpoint_awake(endpoint)
-            if not wake_ok:
-                err_msg = f"Endpoint '{endpoint.name}' wake pre-flight failed:\n{wake_msg}"
-                _finish_remaining(err_msg)
-                return False, err_msg
-
-        for item in validated:
-            store.update_phase(item["session_id"], "prewarming")
-        warm_ok, warm_msg = prewarm_model(
-            endpoint,
-            role.model,
-            min(cfg.prewarm_timeout_seconds, cfg.max_timeout_seconds),
-        )
-        if not warm_ok:
-            _finish_remaining(warm_msg)
-            return False, warm_msg
-
-        workers = min(len(validated), max_concurrency)
-        per_task_limit = max(2000, cfg.max_output_chars // max(1, len(validated)))
-
-        def execute_one(item: dict[str, Any]) -> dict[str, Any]:
-            sid = item["session_id"]
-            handle = item["handle"]
-            stagger = 0.25 * (item["idx"] % workers)
-            if stagger > 0:
-                time.sleep(stagger)
-            store.update_phase(sid, "running")
-            task_started = time.monotonic()
-            try:
-                res = run_worker_backend(
-                    backend=item["backend"],
-                    role=role,
-                    endpoint=endpoint,
-                    prompt=item["prompt"],
-                    cwd=item["cwd"],
-                    effort=item["effort"],
-                    timeout_seconds=timeout_seconds,
-                    max_output_chars=cfg.max_output_chars,
-                    provider_timeout_seconds=cfg.provider_timeout_seconds,
-                    cancel_event=handle.cancel_event,
-                    on_process_start=lambda pid, cb, s=sid: store.attach_process(s, pid, cb),
-                    on_event=lambda et, pl, s=sid: store.append_event(s, et, pl),
-                )
-            except Exception as exc:  # noqa: BLE001
-                res = {
-                    "ok": False,
-                    "exit_code": 1,
-                    "duration_s": round(time.monotonic() - task_started, 2),
-                    "metrics": None,
-                    "output": f"Worker execution failed unexpectedly: {exc}",
-                }
-            store.finish(
-                sid,
-                ok=bool(res["ok"]),
-                exit_code=int(res["exit_code"]),
-                duration_s=float(res["duration_s"]),
-                output=str(res["output"]),
-                metrics=res.get("metrics"),
-                cancelled=bool(res.get("cancelled", False)),
-            )
-            return {
-                "id": item["id"],
-                "session_id": sid,
-                "backend": item["backend"],
-                "effort": item["effort"],
-                "cwd": str(item["cwd"]),
-                **res,
-                "output": sanitize_output(res["output"], max_chars=per_task_limit),
-            }
-
-        results: list[dict[str, Any]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(execute_one, item) for item in validated]
-            for fut in futures:
-                results.append(fut.result())
-
-        wave_duration = round(time.monotonic() - wave_started, 2)
-        succeeded = sum(1 for item in results if item["ok"])
-        wave_metrics = format_metrics_summary(_aggregate_metrics(results))
-        wave_metrics_suffix = f", {wave_metrics}" if wave_metrics else ""
-        sections = [
-            f"Parallel wave completed: {succeeded}/{len(results)} succeeded "
-            f"(role={role.name}, backend={wave_backend}, endpoint={endpoint.name}, "
-            f"model={role.model_spec}, max_concurrency={workers}, duration={wave_duration}s{wave_metrics_suffix})."
-        ]
-        for item in results:
-            status_label = "ok" if item["ok"] else f"failed(exit={item['exit_code']})"
-            task_metrics = format_metrics_summary(item.get("metrics"))
-            task_metrics_suffix = f", {task_metrics}" if task_metrics else ""
-            sections.append(
-                f"### {item['id']} [session={item['session_id']}, backend={item['backend']}, {status_label}, "
-                f"effort={item['effort']}, duration={item['duration_s']}s{task_metrics_suffix}, cwd={item['cwd']}]\n\n{item['output']}"
-            )
-
-        return succeeded > 0, "\n\n".join(sections)
-    finally:
-        _finish_remaining("Parallel wave aborted unexpectedly.")
 
 
 def tool_wake_endpoint(cfg: OrchestratorConfig, args: dict[str, Any]) -> tuple[bool, str]:

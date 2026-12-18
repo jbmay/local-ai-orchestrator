@@ -101,6 +101,11 @@ let
         default = false;
         description = "Whether switching models on this endpoint evicts the currently resident model.";
       };
+      contention_factor = lib.mkOption {
+        type = lib.types.float;
+        default = 0.45;
+        description = "Per-additional-slot slowdown factor (1 + c*(k-1)) used by the EFT work-stealing scheduler.";
+      };
       description = lib.mkOption {
         type = lib.types.str;
         default = "";
@@ -214,6 +219,7 @@ let
         api_key
         api_key_env
         mutually_exclusive_models
+        contention_factor
         description
         ;
       prewarm_path =
@@ -463,7 +469,7 @@ in
     installCliPackages = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Install local-ai-mcp, local-ai-wake, local-ai-worker, local-ai-dashboard, local-ai-sdk-install, and (if enabled) agy-delegate into home.packages.";
+      description = "Install local-ai-mcp, local-ai-wake, local-ai-worker, local-ai-wave, local-ai-orchestrate, local-ai-dashboard, local-ai-sdk-install, and (if enabled) agy-delegate into home.packages.";
     };
 
     dashboard = {
@@ -550,7 +556,7 @@ in
     configureOpencode = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Install generic OpenCode agents (local-scout, local-worker) and configure OpenCode providers.";
+      description = "Install generic OpenCode agents (local-scout, local-worker, local-orchestrator) and configure OpenCode providers.";
     };
 
     manageOpencodeJson = lib.mkOption {
@@ -589,6 +595,8 @@ in
           builtPackages.local-ai-mcp
           builtPackages.local-ai-wake
           builtPackages.local-ai-worker
+          builtPackages.local-ai-wave
+          builtPackages.local-ai-orchestrate
           builtPackages.local-ai-dashboard
           builtPackages.local-ai-sdk-install
         ] ++ lib.optional cfg.configureAgyDelegate builtPackages.agy-delegate;
@@ -627,6 +635,7 @@ in
       (lib.mkIf cfg.configureOpencode {
         xdg.configFile."opencode/agents/local-scout.md".source = "${repoRoot}/agents/opencode/local-scout.md";
         xdg.configFile."opencode/agents/local-worker.md".source = "${repoRoot}/agents/opencode/local-worker.md";
+        xdg.configFile."opencode/agents/local-orchestrator.md".source = "${repoRoot}/agents/opencode/local-orchestrator.md";
       })
 
       (lib.mkIf (cfg.configureOpencode && cfg.manageOpencodeJson && groupedProviders != { }) {

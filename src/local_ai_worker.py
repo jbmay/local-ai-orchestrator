@@ -9,7 +9,15 @@ import sys
 import time
 from pathlib import Path
 
-from local_ai_config import BACKENDS, EFFORT_LEVELS, __version__, load_config
+from local_ai_config import (
+    BACKENDS,
+    EFFORT_LEVELS,
+    __version__,
+    allowed_roles_from_env,
+    check_role_dispatch_policy,
+    effective_role_concurrency,
+    load_config,
+)
 from local_ai_runner import (
     build_status_report,
     prewarm_model,
@@ -65,16 +73,24 @@ def main(argv: list[str] | None = None) -> int:
         if not cfg.roles:
             print(f"No roles configured in {cfg.config_path}.", file=sys.stderr)
             return 1
+        allowed = allowed_roles_from_env()
         print("ROLE\tMODE\tENDPOINT\tMODEL\tCONCURRENCY\tCONTEXT")
         for role in cfg.roles.values():
+            if allowed is not None and role.name not in allowed:
+                continue
             print(
                 f"{role.name}\t{role.mode}\t{role.endpoint}\t{role.model}\t"
-                f"{role.max_concurrency}\t{role.context_window}"
+                f"{effective_role_concurrency(role)}\t{role.context_window}"
             )
         return 0
 
     if not args.role:
         parser.error("ROLE is required unless --list-roles or --status is passed.")
+
+    policy_err = check_role_dispatch_policy(args.role)
+    if policy_err:
+        print(policy_err, file=sys.stderr)
+        return 2
 
     role, endpoint, role_err = cfg.get_role(args.role)
     if role_err or role is None or endpoint is None:

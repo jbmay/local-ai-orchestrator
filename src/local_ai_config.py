@@ -18,6 +18,8 @@ BACKENDS = ("opencode", "pi", "sdk")
 ENDPOINT_APIS = ("llama-swap", "openai")
 ROLE_MODES = ("read-only", "edit")
 WAKE_TYPES = ("upsnap", "command")
+TASK_WEIGHTS = ("heavy", "normal", "light")
+TASK_WEIGHT_MULTIPLIERS = {"heavy": 1.8, "normal": 1.0, "light": 0.55}
 __version__ = "0.1.0"  # x-release-please-version
 
 
@@ -209,6 +211,7 @@ class EndpointConfig:
     api_key_env: str | None = None
     prewarm_path: str | None = None
     mutually_exclusive_models: bool = False
+    contention_factor: float = 0.45
     description: str = ""
     wake: WakeConfig | None = None
 
@@ -511,6 +514,9 @@ def parse_config_dict(raw: dict[str, Any], config_path: Path, exists: bool = Tru
         else:
             prewarm_path = "/upstream/{model}/health" if api == "llama-swap" else None
 
+        raw_contention = ep_val.get("contention_factor", 0.45)
+        contention_factor = max(0.0, min(2.0, float(raw_contention if raw_contention is not None else 0.45)))
+
         endpoints[ep_name] = EndpointConfig(
             name=ep_name,
             url=url,
@@ -519,6 +525,7 @@ def parse_config_dict(raw: dict[str, Any], config_path: Path, exists: bool = Tru
             api_key_env=str(ep_val["api_key_env"]).strip() if ep_val.get("api_key_env") else None,
             prewarm_path=prewarm_path,
             mutually_exclusive_models=bool(ep_val.get("mutually_exclusive_models", False)),
+            contention_factor=contention_factor,
             description=str(ep_val.get("description") or "").strip(),
             wake=_parse_wake(ep_val.get("wake"), ep_name),
         )
@@ -628,3 +635,176 @@ def load_config(path: Path | None = None) -> OrchestratorConfig:
             exists=True,
             load_error=f"Failed to load {cfg_path}: {exc}",
         )
+
+
+def orchestrator_depth() -> int:
+    raw = os.environ.get("LOCAL_AI_ORCHESTRATOR_DEPTH", "").strip()
+    if not raw:
+        return 0
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+def parent_session_id_from_env() -> str | None:
+    raw = os.environ.get("LOCAL_AI_PARENT_SESSION_ID", "").strip()
+    return raw or None
+
+
+def allowed_roles_from_env() -> set[str] | None:
+    raw = os.environ.get("LOCAL_AI_ALLOWED_ROLES", "").strip()
+    if not raw:
+        return None
+    items = {part.strip() for part in raw.split(",") if part.strip()}
+    return items if items else None
+
+
+def role_concurrency_overrides_from_env() -> dict[str, int]:
+    raw = os.environ.get("LOCAL_AI_ROLE_CONCURRENCY_OVERRIDES", "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in parsed.items():
+        if isinstance(k, str) and k.strip() and not isinstance(v, bool) and isinstance(v, (int, float)):
+            val = int(v)
+            if val >= 1:
+                out[k.strip()] = val
+    return out
+
+
+def check_role_dispatch_policy(role_name: str, *, is_orchestrator: bool = False) -> str | None:
+    depth = orchestrator_depth()
+    if is_orchestrator and depth >= 1:
+        return (
+            f"Nested orchestrators are not permitted (LOCAL_AI_ORCHESTRATOR_DEPTH={depth}); "
+            "delegate to approved leaf worker roles instead."
+        )
+    if not is_orchestrator and depth >= 2:
+        return (
+            f"Leaf workers cannot spawn nested subagents (LOCAL_AI_ORCHESTRATOR_DEPTH={depth})."
+        )
+    if not is_orchestrator:
+        allowed = allowed_roles_from_env()
+        if allowed is not None and role_name not in allowed:
+            return (
+                f"Role '{role_name}' is not permitted in this orchestrator session. "
+                f"Allowed worker roles: {', '.join(sorted(allowed))}."
+            )
+    return None
+
+
+def effective_role_concurrency(role: RoleConfig) -> int:
+    overrides = role_concurrency_overrides_from_env()
+    if role.name in overrides:
+        return max(1, min(overrides[role.name], role.max_concurrency))
+    return role.max_concurrency
+
+
+def resolve_orchestration_plan(
+    cfg: OrchestratorConfig,
+    orchestrator_role_name: str,
+    raw_worker_specs: list[str],
+    *,
+    allow_model_thrash: bool = False,
+) -> tuple[dict[str, Any] | None, str | None]:
+    orch_role, orch_ep, orch_err = cfg.get_role(orchestrator_role_name.strip())
+    if orch_err or orch_role is None or orch_ep is None:
+        return None, orch_err or f"Unknown orchestrator role '{orchestrator_role_name}'."
+
+    tokens: list[str] = []
+    for raw in raw_worker_specs:
+        for part in str(raw).split(","):
+            stripped = part.strip()
+            if stripped:
+                tokens.append(stripped)
+
+    if not tokens:
+        return None, "At least one worker role must be specified via --workers."
+
+    parsed_workers: list[dict[str, Any]] = []
+    seen_specs: dict[str, int] = {}
+    for tok in tokens:
+        if ":" in tok:
+            role_part, slots_part = tok.split(":", 1)
+            role_name = role_part.strip()
+            slots_str = slots_part.strip()
+            if not role_name or not slots_str:
+                return None, f"Invalid worker spec '{tok}'; expected 'role' or 'role:slots'."
+            try:
+                explicit_slots: int | None = int(slots_str)
+            except ValueError:
+                return None, f"Invalid slot count in worker spec '{tok}'; expected a positive integer."
+        else:
+            role_name = tok
+            explicit_slots = None
+
+        w_role, w_ep, w_err = cfg.get_role(role_name)
+        if w_err or w_role is None or w_ep is None:
+            return None, w_err or f"Unknown worker role '{role_name}'."
+
+        if explicit_slots is not None:
+            if explicit_slots < 1 or explicit_slots > w_role.max_concurrency:
+                return (
+                    None,
+                    f"Slot count {explicit_slots} for worker role '{w_role.name}' is out of bounds "
+                    f"(allowed: 1..{w_role.max_concurrency}).",
+                )
+            eff_conc = explicit_slots
+        elif w_role.endpoint == orch_role.endpoint and w_role.model == orch_role.model:
+            eff_conc = max(1, w_role.max_concurrency - 1)
+        else:
+            eff_conc = w_role.max_concurrency
+
+        if w_role.name in seen_specs:
+            if seen_specs[w_role.name] != eff_conc:
+                return (
+                    None,
+                    f"Conflicting duplicate worker specs for role '{w_role.name}' "
+                    f"({seen_specs[w_role.name]} vs {eff_conc} slots).",
+                )
+            continue
+
+        if (
+            w_role.endpoint == orch_role.endpoint
+            and orch_ep.mutually_exclusive_models
+            and w_role.model != orch_role.model
+            and not allow_model_thrash
+        ):
+            return (
+                None,
+                f"Role '{w_role.name}' targets mutually_exclusive endpoint '{orch_ep.name}' with model "
+                f"'{w_role.model}', which conflicts with orchestrator model '{orch_role.model}'. "
+                "Choose a worker on another endpoint or the same model, or pass --allow-model-thrash.",
+            )
+
+        seen_specs[w_role.name] = eff_conc
+        parsed_workers.append(
+            {
+                "role": w_role,
+                "endpoint": w_ep,
+                "effective_concurrency": eff_conc,
+                "shared_model_with_orchestrator": (
+                    w_role.endpoint == orch_role.endpoint and w_role.model == orch_role.model
+                ),
+            }
+        )
+
+    return (
+        {
+            "orchestrator_role": orch_role,
+            "orchestrator_endpoint": orch_ep,
+            "workers": parsed_workers,
+            "allowed_roles": [item["role"].name for item in parsed_workers],
+            "concurrency_overrides": {
+                item["role"].name: item["effective_concurrency"] for item in parsed_workers
+            },
+        },
+        None,
+    )

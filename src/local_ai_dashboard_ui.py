@@ -80,6 +80,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .wave-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; background: var(--bg-card); border-bottom: 1px solid var(--border); cursor: pointer; }
   .wave-head:hover { background: var(--bg-hover); }
   .wave-tasks { display: flex; flex-direction: column; }
+  .orch-box { border: 1px solid rgba(188, 140, 255, 0.35); border-radius: 8px; background: rgba(188, 140, 255, 0.03); overflow: hidden; margin-bottom: 9px; }
+  .orch-parent { border-bottom: 1px solid var(--border); }
+  .orch-parent > .sess-row { border: none; border-radius: 0; margin-bottom: 0; }
+  .orch-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 12px; background: rgba(188, 140, 255, 0.08); border-top: 1px solid var(--border); font-size: 12px; color: var(--purple); cursor: pointer; }
+  .orch-bar:hover { background: rgba(188, 140, 255, 0.14); }
+  .orch-children { padding: 8px 10px 4px 18px; border-left: 2px solid rgba(188, 140, 255, 0.35); margin-left: 10px; }
 
   .sess-row { display: flex; flex-direction: column; gap: 5px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-card); cursor: pointer; margin-bottom: 7px; transition: border-color 0.12s, background 0.12s; }
   .wave-tasks .sess-row { border: none; border-bottom: 1px solid var(--border); border-radius: 0; margin-bottom: 0; background: transparent; padding-left: 20px; }
@@ -226,6 +232,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     overviewEs: null,
     sessionEs: null,
     collapsedWaves: new Set(),
+    collapsedOrchs: new Set(),
   };
 
   const el = (id) => document.getElementById(id);
@@ -431,7 +438,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>`;
   }
 
-  function renderSessionGroup(sessions, canCancel) {
+  function renderFlatOrWaveGroup(sessions, canCancel) {
     if (!sessions.length) return "";
     const items = [];
     const waves = new Map();
@@ -476,7 +483,59 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }).join("");
   }
 
+  function renderSessionGroup(sessions, canCancel, childrenByParent) {
+    if (!sessions.length) return "";
+    const topItems = [];
+    const waves = new Map();
+    for (const s of sessions) {
+      const children = childrenByParent.get(s.session_id) || [];
+      if (s.tool === "orchestrate" || children.length > 0) {
+        topItems.push({ type: "orch", session: s, children });
+      } else if (s.wave_id) {
+        if (!waves.has(s.wave_id)) {
+          const grp = { type: "wave", wave_id: s.wave_id, tasks: [] };
+          waves.set(s.wave_id, grp);
+          topItems.push(grp);
+        }
+        waves.get(s.wave_id).tasks.push(s);
+      } else {
+        topItems.push({ type: "single", session: s });
+      }
+    }
+
+    return topItems.map((item) => {
+      if (item.type === "orch") {
+        const children = item.children;
+        const collapsed = state.collapsedOrchs.has(item.session.session_id);
+        const childRunning = children.filter((c) => c.status === "running" || c.status === "orphaned_running").length;
+        const childLabel = children.length
+          ? `${children.length} child session${children.length === 1 ? "" : "s"}${childRunning ? ` (${childRunning} running)` : ""}`
+          : "No child workers dispatched yet";
+        return `
+          <div class="orch-box">
+            <div class="orch-parent">${renderSessionRow(item.session, canCancel)}</div>
+            <div class="orch-bar" data-orch="${esc(item.session.session_id)}">
+              <span>${collapsed ? "▶" : "▼"} Orchestrator Tree · ${esc(childLabel)}</span>
+            </div>
+            <div class="orch-children ${collapsed ? "hidden" : ""}">
+              ${children.length ? renderFlatOrWaveGroup(children, canCancel) : '<div class="muted" style="font-size:12px;padding:4px 0;">Waiting for child tasks...</div>'}
+            </div>
+          </div>`;
+      }
+      if (item.type === "single") return renderSessionRow(item.session, canCancel);
+      return renderFlatOrWaveGroup(item.tasks, canCancel);
+    }).join("");
+  }
+
   function bindSessionListHandlers(container) {
+    container.querySelectorAll(".orch-bar").forEach((ob) => {
+      ob.addEventListener("click", () => {
+        const oid = ob.getAttribute("data-orch");
+        if (state.collapsedOrchs.has(oid)) state.collapsedOrchs.delete(oid);
+        else state.collapsedOrchs.add(oid);
+        renderSessions(state.overview);
+      });
+    });
     container.querySelectorAll(".wave-head").forEach((wh) => {
       wh.addEventListener("click", () => {
         const wid = wh.getAttribute("data-wave");
@@ -499,18 +558,37 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   function renderSessions(ov) {
     if (!ov) return;
     const sessSnap = ov.sessions || {};
-    const active = (sessSnap.active || []).filter(matchesFilters);
-    const recent = (sessSnap.recent || []).filter(matchesFilters);
+    const activeAll = (sessSnap.active || []).filter(matchesFilters);
+    const recentAll = (sessSnap.recent || []).filter(matchesFilters);
     const canCancel = Boolean(ov.capabilities && ov.capabilities.can_cancel);
 
-    el("active-count").textContent = String(active.length);
-    el("recent-count").textContent = String(recent.length);
+    const visibleById = new Map();
+    for (const s of activeAll) visibleById.set(s.session_id, s);
+    for (const s of recentAll) visibleById.set(s.session_id, s);
+
+    const childrenByParent = new Map();
+    const nestedIds = new Set();
+    for (const s of [...activeAll, ...recentAll]) {
+      if (s.parent_session_id && visibleById.has(s.parent_session_id)) {
+        if (!childrenByParent.has(s.parent_session_id)) {
+          childrenByParent.set(s.parent_session_id, []);
+        }
+        childrenByParent.get(s.parent_session_id).push(s);
+        nestedIds.add(s.session_id);
+      }
+    }
+
+    const activeTop = activeAll.filter((s) => !nestedIds.has(s.session_id));
+    const recentTop = recentAll.filter((s) => !nestedIds.has(s.session_id));
+
+    el("active-count").textContent = String(activeAll.length);
+    el("recent-count").textContent = String(recentAll.length);
     el("summary-counts").textContent = `${(sessSnap.active || []).length} active · ${(sessSnap.recent || []).length} recent`;
 
     const activeEl = el("active-list");
     const recentEl = el("recent-list");
-    activeEl.innerHTML = active.length ? renderSessionGroup(active, canCancel) : '<div class="empty">No matching active sessions.</div>';
-    recentEl.innerHTML = recent.length ? renderSessionGroup(recent, canCancel) : '<div class="empty">No matching finished sessions.</div>';
+    activeEl.innerHTML = activeTop.length ? renderSessionGroup(activeTop, canCancel, childrenByParent) : '<div class="empty">No matching active sessions.</div>';
+    recentEl.innerHTML = recentTop.length ? renderSessionGroup(recentTop, canCancel, childrenByParent) : '<div class="empty">No matching finished sessions.</div>';
 
     bindSessionListHandlers(activeEl);
     bindSessionListHandlers(recentEl);

@@ -16,8 +16,8 @@ Use the active frontier agent (`agy`) as the root architect and coordinator, and
   2. Synthesize findings in the coordinator and plan strictly disjoint file ownership.
   3. Dispatch edit workers in a single `run_parallel_workers` wave once ready to implement and test.
 - **Never alternate** between two different models on the same mutually-exclusive endpoint within the same step.
-- Roles hosted on **independent endpoints** (e.g., a separate LAN GPU box) may run concurrently without triggering model reloads on other endpoints.
-- Call `local_ai_status` whenever you are unsure which model is currently resident or whether a wake-enabled endpoint is online.
+- Roles hosted on **independent endpoints** (e.g., a separate LAN GPU box) may run concurrently in a single heterogeneous wave: pass `roles: ["fast-role", "multi-slot-role"]` to `run_parallel_workers` (with optional `role_concurrency`, task `weight: "heavy"|"normal"|"light"`, and intra-wave `depends_on` DAG links) so the MCP's EFT work-stealing scheduler keeps all endpoints saturated without sequential turn barriers.
+- Call `local_ai_status` whenever you are unsure which model is currently resident, observed `ewma_tok_s` performance, or whether a wake-enabled endpoint is online.
 
 ## Structured Return Summaries & Scope Hygiene
 
@@ -27,6 +27,12 @@ Use the active frontier agent (`agy`) as the root architect and coordinator, and
   3. Explicit scope boundaries (read-only for scout roles; no commits/pushes/unrelated edits for edit roles; never start lingering background servers in shell commands).
 - Enforce concise structured summaries (`## Findings` or `## Changes`, `## Commands Run`, `## Blockers`) so verbose local reasoning does not bloat the coordinator's context window.
 - Never call `agy-delegate` from inside `agy` (use `agy-delegate` only from Pi or OpenCode when escalating back up to Gemini).
+
+## Async Milestone Handoff (Zero-Token-Wait Local Orchestrator)
+
+- For multi-feature milestones planned in `agy`, instead of micro-managing every leaf worker turn via synchronous MCP calls, hand execution off to a dynamically composed local orchestrator (`local-ai-orchestrate`) launched via `run_command` with `WaitMsBeforeAsync: 500` (and `NotificationTimeoutSeconds` omitted or high), then **end your turn** (call no more tools) so `agy` spends zero tokens while waiting and wakes up automatically when the command exits.
+- Discover roles with `local_ai_status` first, then select `--orchestrator <role>` and `--workers <role1[:slots],role2[:slots]>` respecting model-homogeneous rules (either separate endpoints or the same model on a `mutually_exclusive_models: true` endpoint).
+- Default `--ambiguity-policy decide` resolves minor ambiguities autonomously with durable notes in `## Decisions Made` (and optional `--decisions-file` / `--checkpoint-file`); pass `--ambiguity-policy block` when you want the orchestrator to stop and wake `agy` on architectural ambiguities.
 
 ## Timeout & Disconnect Recovery
 

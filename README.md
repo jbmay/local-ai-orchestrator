@@ -20,7 +20,7 @@ A hardware-agnostic MCP server, CLI toolkit, and [Antigravity (`agy`)](https://a
 | :--- | :--- |
 | `local_ai_status()` | Inspect configured endpoints, live loaded/available models, mutual-exclusivity flags, wake capabilities, roles, and available backends. |
 | `run_worker(role, prompt, cwd?, backend?, reasoning_effort?, wake?, timeout_seconds?)` | Run a single scoped worker or read-only scout for any configured role, with automatic wake + pre-warming. |
-| `run_parallel_workers(role, tasks, backend?, max_concurrency?, wake?, timeout_seconds?)` | Wake (if configured) and pre-warm a role's model once, then execute a homogeneous parallel batch of disjoint tasks. |
+| `run_parallel_workers(role? \| roles?, tasks, role_concurrency?, ...)` | Wake and pre-warm one or more roles across endpoints concurrently, then drive a shared EFT work-stealing queue with `weight` hints and intra-wave `depends_on` DAGs. |
 | `wake_endpoint(endpoint, action?)` | Check status (`"status"`) or wake (`"ensure"`) any configured endpoint with a wake hook. |
 
 ## Quick Start (Linux / macOS — Non-NixOS)
@@ -158,6 +158,29 @@ local-ai-worker fast-worker --dir ./app --effort medium "Add unit tests for pars
 # Escalate from Pi or OpenCode back up to Gemini via the authenticated agy CLI
 agy-delegate --model gemini-4-neon-high -- 'Review src/auth.ts for session expiry bugs.'
 ```
+
+## Async Milestone Orchestration (`local-ai-orchestrate` & `local-ai-wave`)
+
+Instead of spending frontier turns micro-managing every leaf worker call, `agy` can compose a dynamic local orchestrator over any combination of configured roles and launch it via backgrounded `run_command` (spending zero tokens while waiting and waking automatically on exit):
+
+```bash
+# Example: fast role on primary host orchestrates + shares remaining slots + delegates to a GPU node
+local-ai-orchestrate \
+  --orchestrator scout-fast \
+  --workers scout-fast,gpu-coder \
+  --dir . \
+  --spec-file docs/milestone-1.md \
+  --checkpoint-file .milestone-progress.md \
+  --decisions-file .milestone-decisions.md \
+  --ambiguity-policy decide
+```
+
+Key capabilities:
+- **Dynamic slot accounting & anti-thrash preflight:** Automatically subtracts 1 slot when a worker shares `(endpoint, model)` with the running orchestrator (`max(1, max_concurrency - 1)` unless overridden with `role:N`), and refuses mismatched models on `mutually_exclusive_models: true` endpoints unless `--allow-model-thrash` is passed.
+- **Hard runtime enforcement:** Injects `LOCAL_AI_ALLOWED_ROLES`, `LOCAL_AI_ROLE_CONCURRENCY_OVERRIDES`, `LOCAL_AI_ORCHESTRATOR_DEPTH`, and `LOCAL_AI_PARENT_SESSION_ID` into child MCP (`local-ai-mcp`) and CLI (`local-ai-worker`, `local-ai-wave`) invocations.
+- **No premature wall-clock kills:** `--timeout` defaults to `0` (disabled), bounded by `--max-steps` (default `100`), per-worker timeouts, and cascade-cancelling manual **Cancel** in `local-ai-dashboard` (which renders nested Orchestrator → Waves → Workers trees).
+- **Heterogeneous EFT work-stealing waves:** Both `run_parallel_workers(roles=[...], tasks=[...])` and `local-ai-wave role1,role2` share a speed-aware work-stealing queue (using rolling 1-slot normalized `ewma_tok_s` / `ewma_duration_s` and per-endpoint `contention_factor`, default `0.45`), Longest-Processing-Time-First (`weight`) ordering, and intra-wave `depends_on` DAG links.
+- **Ambiguity toggle:** `--ambiguity-policy decide` (default) resolves ambiguities autonomously and logs them in `## Decisions Made` / `--decisions-file`; `--ambiguity-policy block` stops on genuine ambiguities and returns `## Blockers` to wake `agy`.
 
 On NixOS, set `programs.local-ai-orchestrator.agyPackage = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.antigravity-cli;` if you want `agy` bundled onto `agy-delegate`'s `PATH` automatically.
 

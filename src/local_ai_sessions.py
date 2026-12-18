@@ -20,6 +20,7 @@ from local_ai_config import (
     RoleConfig,
     default_host_id,
     http_request_json,
+    parent_session_id_from_env,
     sanitize_output,
 )
 
@@ -340,9 +341,11 @@ class SessionStore:
                 output_preview TEXT,
                 host_id TEXT NOT NULL DEFAULT '',
                 wave_id TEXT,
+                parent_session_id TEXT,
                 last_heartbeat_at TEXT,
                 event_bytes INTEGER NOT NULL DEFAULT 0,
-                events_truncated INTEGER NOT NULL DEFAULT 0
+                events_truncated INTEGER NOT NULL DEFAULT 0,
+                active_slots INTEGER
             );
             """
         )
@@ -353,13 +356,18 @@ class SessionStore:
         migrations = (
             ("host_id", "TEXT NOT NULL DEFAULT ''"),
             ("wave_id", "TEXT"),
+            ("parent_session_id", "TEXT"),
             ("last_heartbeat_at", "TEXT"),
             ("event_bytes", "INTEGER NOT NULL DEFAULT 0"),
             ("events_truncated", "INTEGER NOT NULL DEFAULT 0"),
+            ("active_slots", "INTEGER"),
         )
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
                 self._conn.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_def};")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);"
+        )
 
         self._conn.execute(
             """
@@ -461,6 +469,7 @@ class SessionStore:
             "session_id": row["session_id"],
             "host_id": row["host_id"] or self.host_id,
             "wave_id": row["wave_id"],
+            "parent_session_id": row["parent_session_id"] if "parent_session_id" in row.keys() else None,
             "server_pid": row["server_pid"],
             "worker_pid": row["worker_pid"],
             "tool": row["tool"],
@@ -485,6 +494,7 @@ class SessionStore:
             "output_preview": row["output_preview"],
             "event_bytes": row["event_bytes"],
             "events_truncated": row["events_truncated"],
+            "active_slots": row["active_slots"] if "active_slots" in row.keys() else None,
         }
 
     def _push_session_locked(self, session_id: str) -> None:
@@ -638,6 +648,8 @@ class SessionStore:
         task_id: str | None = None,
         phase: str = "starting",
         wave_id: str | None = None,
+        parent_session_id: str | None = None,
+        active_slots: int | None = None,
     ) -> tuple[str, LiveSessionHandle]:
         with self._lock:
             self._seq += 1
@@ -649,6 +661,9 @@ class SessionStore:
                 else f"run-{self.server_pid}-{nonce}-{seq}"
             )
             started_at = _utc_now_iso()
+            resolved_parent = (
+                parent_session_id if parent_session_id is not None else parent_session_id_from_env()
+            )
             handle = LiveSessionHandle(session_id=session_id, started_mono=time.monotonic())
             self._live[session_id] = handle
             self._event_seq[session_id] = 0
@@ -659,8 +674,9 @@ class SessionStore:
                     session_id, server_pid, worker_pid, tool, task_id,
                     role, mode, endpoint, model, backend, effort, cwd,
                     prompt_preview, status, phase, started_at,
-                    host_id, wave_id, last_heartbeat_at, event_bytes, events_truncated
-                ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, 0, 0)
+                    host_id, wave_id, parent_session_id, last_heartbeat_at,
+                    event_bytes, events_truncated, active_slots
+                ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, 0, 0, ?)
                 """,
                 (
                     session_id,
@@ -679,7 +695,9 @@ class SessionStore:
                     started_at,
                     self.host_id,
                     wave_id,
+                    resolved_parent,
                     started_at,
+                    int(active_slots) if active_slots is not None else None,
                 ),
             )
             self._conn.commit()
@@ -852,6 +870,7 @@ class SessionStore:
             "session_id": row["session_id"],
             "host_id": (row["host_id"] if "host_id" in keys else "") or self.host_id,
             "wave_id": row["wave_id"] if "wave_id" in keys else None,
+            "parent_session_id": row["parent_session_id"] if "parent_session_id" in keys else None,
             "server_pid": row["server_pid"],
             "worker_pid": row["worker_pid"],
             "tool": row["tool"],
@@ -869,6 +888,7 @@ class SessionStore:
             "started_at": row["started_at"],
             "last_heartbeat_at": row["last_heartbeat_at"] if "last_heartbeat_at" in keys else None,
             "events_truncated": bool(row["events_truncated"]) if "events_truncated" in keys else False,
+            "active_slots": row["active_slots"] if "active_slots" in keys else None,
             "metrics": metrics,
         }
 
@@ -1014,8 +1034,9 @@ class SessionStore:
                             role, mode, endpoint, model, backend, effort, cwd,
                             prompt_preview, status, phase, started_at, finished_at,
                             duration_s, exit_code, metrics_json, output_text, output_preview,
-                            host_id, wave_id, last_heartbeat_at, event_bytes, events_truncated
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            host_id, wave_id, parent_session_id, last_heartbeat_at,
+                            event_bytes, events_truncated, active_slots
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(session_id) DO UPDATE SET
                             worker_pid = COALESCE(excluded.worker_pid, sessions.worker_pid),
                             status = excluded.status,
@@ -1028,9 +1049,11 @@ class SessionStore:
                             output_preview = COALESCE(excluded.output_preview, sessions.output_preview),
                             host_id = excluded.host_id,
                             wave_id = COALESCE(excluded.wave_id, sessions.wave_id),
+                            parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
                             last_heartbeat_at = COALESCE(excluded.last_heartbeat_at, sessions.last_heartbeat_at),
                             event_bytes = MAX(sessions.event_bytes, excluded.event_bytes),
-                            events_truncated = MAX(sessions.events_truncated, excluded.events_truncated)
+                            events_truncated = MAX(sessions.events_truncated, excluded.events_truncated),
+                            active_slots = COALESCE(excluded.active_slots, sessions.active_slots)
                         """,
                         (
                             sid,
@@ -1057,9 +1080,11 @@ class SessionStore:
                             item.get("output_preview"),
                             str(item.get("host_id") or host_id),
                             item.get("wave_id"),
+                            item.get("parent_session_id"),
                             str(item.get("last_heartbeat_at") or now_iso),
                             int(item.get("event_bytes") or 0),
                             1 if item.get("events_truncated") else 0,
+                            int(item["active_slots"]) if item.get("active_slots") is not None else None,
                         ),
                     )
                     sessions_count += 1
@@ -1169,7 +1194,39 @@ class SessionStore:
 
         return self.get(session_id, include_full_output=True)
 
-    def cancel(self, session_id: str) -> tuple[bool, str, dict[str, Any] | None]:
+    def list_children(self, parent_session_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM sessions
+                WHERE parent_session_id = ?
+                ORDER BY started_at ASC, rowid ASC
+                """,
+                (parent_session_id,),
+            ).fetchall()
+            return [self._row_to_dict(r, include_full_output=False) for r in rows]
+
+    def cancel_children(self, parent_session_id: str) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT session_id FROM sessions
+                WHERE parent_session_id = ?
+                  AND status IN ('running', 'orphaned_running')
+                ORDER BY started_at ASC, rowid ASC
+                """,
+                (parent_session_id,),
+            ).fetchall()
+            child_ids = [str(r["session_id"]) for r in rows if str(r["session_id"]) != parent_session_id]
+
+        cancelled_ids: list[str] = []
+        for cid in child_ids:
+            ok, _, _ = self.cancel(cid, cascade=True)
+            if ok:
+                cancelled_ids.append(cid)
+        return cancelled_ids
+
+    def cancel(self, session_id: str, *, cascade: bool = True) -> tuple[bool, str, dict[str, Any] | None]:
         cb: Callable[[], None] | None = None
         orphan_pid: int | None = None
         remote_running_pid: int | None = None
@@ -1200,6 +1257,8 @@ class SessionStore:
                     self._conn.commit()
                     self._push_session_locked(session_id)
                 else:
+                    if cascade:
+                        self.cancel_children(session_id)
                     return (
                         True,
                         f"Session '{session_id}' is already {row['status']}.",
@@ -1212,12 +1271,16 @@ class SessionStore:
                     cb()
                 except Exception:  # noqa: BLE001
                     pass
+            if cascade:
+                self.cancel_children(session_id)
             row_dict = self.get(session_id, include_full_output=False)
             return True, f"Cancellation requested for active session '{session_id}'.", row_dict
 
         if is_remote_running:
             if remote_running_pid is not None:
                 _terminate_pid(remote_running_pid)
+            if cascade:
+                self.cancel_children(session_id)
             row_dict = self.get(session_id, include_full_output=False)
             return True, f"Cancellation requested for active session '{session_id}'.", row_dict
 
@@ -1264,6 +1327,8 @@ class SessionStore:
                 (session_id,),
             ).fetchone()
             row_dict = self._row_to_dict(updated, include_full_output=False) if updated is not None else None
+        if cascade:
+            self.cancel_children(session_id)
         return True, f"Cancelled orphaned worker process for session '{session_id}'.", row_dict
 
     def known_session_ids(self, limit: int = 10) -> list[str]:
@@ -1338,3 +1403,96 @@ class SessionStore:
                 "(or action='cancel' to terminate a stuck worker) before spawning replacement workers on overlapping files."
             ),
         }
+
+    def get_role_perf_stats(
+        self,
+        role_names: list[str] | None = None,
+        *,
+        contention_by_role: dict[str, float] | None = None,
+        limit_per_role: int = 20,
+    ) -> dict[str, dict[str, Any]]:
+        """Compute rolling 1-slot normalized EWMA duration and tok/s per role from completed runs."""
+        alpha = 0.35
+        cap = max(1, min(int(limit_per_role), 100))
+        c_map = contention_by_role or {}
+
+        with self._lock:
+            if role_names is not None:
+                wanted = [r for r in role_names if r]
+                if not wanted:
+                    return {}
+                placeholders = ", ".join("?" for _ in wanted)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT role, duration_s, metrics_json, active_slots
+                    FROM sessions
+                    WHERE status = 'completed'
+                      AND duration_s IS NOT NULL
+                      AND duration_s > 0.5
+                      AND role IN ({placeholders})
+                    ORDER BY COALESCE(finished_at, started_at) DESC, rowid DESC
+                    """,
+                    tuple(wanted),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT role, duration_s, metrics_json, active_slots
+                    FROM sessions
+                    WHERE status = 'completed'
+                      AND duration_s IS NOT NULL
+                      AND duration_s > 0.5
+                    ORDER BY COALESCE(finished_at, started_at) DESC, rowid DESC
+                    """
+                ).fetchall()
+
+        grouped: dict[str, list[sqlite3.Row]] = {}
+        for row in rows:
+            r_name = str(row["role"])
+            bucket = grouped.setdefault(r_name, [])
+            if len(bucket) < cap:
+                bucket.append(row)
+
+        stats: dict[str, dict[str, Any]] = {}
+        if role_names is not None:
+            for r_name in role_names:
+                if r_name:
+                    stats[r_name] = {"samples": 0, "ewma_duration_s": None, "ewma_tok_s": None}
+
+        for r_name, bucket in grouped.items():
+            c_factor = max(0.0, float(c_map.get(r_name, 0.45)))
+            ewma_dur: float | None = None
+            ewma_tok_s: float | None = None
+            for row in reversed(bucket):
+                dur = float(row["duration_s"])
+                slots = max(1, int(row["active_slots"])) if row["active_slots"] is not None else 1
+                scale = 1.0 + c_factor * (slots - 1)
+                norm_dur = dur / scale
+                ewma_dur = norm_dur if ewma_dur is None else (alpha * norm_dur + (1.0 - alpha) * ewma_dur)
+
+                raw_metrics = row["metrics_json"]
+                if isinstance(raw_metrics, str) and raw_metrics:
+                    try:
+                        m = json.loads(raw_metrics)
+                    except json.JSONDecodeError:
+                        m = None
+                    if isinstance(m, dict):
+                        out_tok = m.get("output_tokens") if isinstance(m.get("output_tokens"), int) else 0
+                        think_tok = m.get("reasoning_tokens") if isinstance(m.get("reasoning_tokens"), int) else 0
+                        gen_tok = out_tok + think_tok
+                        if gen_tok <= 0 and isinstance(m.get("total_tokens"), int) and m["total_tokens"] > 0:
+                            gen_tok = m["total_tokens"]
+                        if gen_tok > 0:
+                            norm_tok_s = (float(gen_tok) / dur) * scale
+                            ewma_tok_s = (
+                                norm_tok_s
+                                if ewma_tok_s is None
+                                else (alpha * norm_tok_s + (1.0 - alpha) * ewma_tok_s)
+                            )
+
+            stats[r_name] = {
+                "samples": len(bucket),
+                "ewma_duration_s": round(ewma_dur, 2) if ewma_dur is not None else None,
+                "ewma_tok_s": round(ewma_tok_s, 1) if ewma_tok_s is not None else None,
+            }
+        return stats
