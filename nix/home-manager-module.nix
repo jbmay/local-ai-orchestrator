@@ -385,6 +385,10 @@ let
       cfg.mcpClientTimeoutSeconds
     else
       cfg.maxTimeoutSeconds + 60;
+
+  pluginComponentsJson = builtins.toJSON (
+    lib.optionals cfg.installGlobalRules [ "rules" ] ++ [ "skills" ]
+  );
 in
 {
   options.programs.local-ai-orchestrator = {
@@ -550,7 +554,13 @@ in
     configureAgy = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Install the agy plugin, skills, and merge local-ai-workers into ~/.gemini/config/mcp_config.json and import_manifest.json.";
+      description = "Install the agy plugin, skills, and merge local-ai-workers into ~/.gemini/config/mcp_config.json and import_manifest.json (global rules/AGENTS.md installation is separately controlled by installGlobalRules).";
+    };
+
+    installGlobalRules = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Install rules/AGENTS.md globally into ~/.gemini/config/plugins/local-ai-orchestrator/rules/AGENTS.md and import the 'rules' plugin component. Keep false (default) so local-ai-workers is only used when a project's AGENTS.md/rules or the user explicitly requests it.";
     };
 
     configureOpencode = lib.mkOption {
@@ -648,8 +658,6 @@ in
       (lib.mkIf cfg.configureAgy {
         home.file.".gemini/config/plugins/local-ai-orchestrator/plugin.json".source =
           "${repoRoot}/plugin.json";
-        home.file.".gemini/config/plugins/local-ai-orchestrator/rules/AGENTS.md".source =
-          "${repoRoot}/rules/AGENTS.md";
         home.file.".gemini/config/plugins/local-ai-orchestrator/skills/local-ai-orchestrator/SKILL.md".source =
           "${repoRoot}/skills/local-ai-orchestrator/SKILL.md";
         home.file.".agents/skills/local-ai-orchestrator/SKILL.md".source =
@@ -689,6 +697,7 @@ in
               fi
               now_utc=$(${pkgs.coreutils}/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')
               ${pkgs.jq}/bin/jq -n --argjson existing "$existing_manifest" --arg now "$now_utc" \
+                --argjson components ${lib.escapeShellArg pluginComponentsJson} \
                 '($existing.imports // []) as $imports
                  | ([$imports[] | select(.name == "local-ai-orchestrator") | .importedAt][0] // $now) as $ts
                  | $existing | .imports = (
@@ -696,7 +705,7 @@ in
                        name: "local-ai-orchestrator",
                        source: "local-ai-orchestrator",
                        importedAt: $ts,
-                       components: ["rules", "skills"]
+                       components: $components
                      }]
                    )' > "$manifest_tmp"
               ${pkgs.coreutils}/bin/chmod 644 "$manifest_tmp"
@@ -706,6 +715,11 @@ in
             )
           fi
         '';
+      })
+
+      (lib.mkIf (cfg.configureAgy && cfg.installGlobalRules) {
+        home.file.".gemini/config/plugins/local-ai-orchestrator/rules/AGENTS.md".source =
+          "${repoRoot}/rules/AGENTS.md";
       })
 
       (lib.mkIf cfg.configurePi {

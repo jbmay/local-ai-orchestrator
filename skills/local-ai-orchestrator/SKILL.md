@@ -1,11 +1,13 @@
 ---
 name: local-ai-orchestrator
-description: Use when coordinating multi-agent tasks across configured local/LAN AI endpoints (llama-swap, Ollama, vLLM, llama.cpp), optional Wake-on-LAN hosts, and OpenCode/Pi/Antigravity SDK worker backends.
+description: Use only when the current repository's AGENTS.md/rules explicitly instruct using local-ai-workers/local-ai-orchestrator or the user explicitly asks to delegate tasks across configured local/LAN AI endpoints (llama-swap, Ollama, vLLM, llama.cpp), optional Wake-on-LAN hosts, and OpenCode/Pi/Antigravity SDK worker backends.
 ---
 
 # Local AI Multi-Agent Orchestrator
 
-Use this runbook to delegate bounded reconnaissance and implementation work across any local or LAN endpoints configured in `~/.config/local-ai-orchestrator/config.json` without thrashing model weights.
+**Opt-in only:** Do not invoke `local-ai-workers` MCP tools or `local-ai-orchestrate` unless the current repository's `AGENTS.md`/project rules explicitly instruct you to, or the user explicitly asks to use local workers.
+
+When opted in, use this runbook to delegate bounded reconnaissance and implementation work across any local or LAN endpoints configured in `~/.config/local-ai-orchestrator/config.json` without thrashing model weights.
 
 ## 1. MCP Tools (`local-ai-workers`)
 

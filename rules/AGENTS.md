@@ -1,6 +1,12 @@
 # Local AI Orchestrator Guardrails
 
-Use the active frontier agent (`agy`) as the root architect and coordinator, and delegate bounded reconnaissance, log analysis, and scoped implementation waves to local/LAN hardware workers through the `local-ai-workers` MCP tools (or `local-ai-worker` from the CLI when outside `agy`).
+## Opt-In Only (Do Not Delegate by Default)
+
+- **Do NOT call `local-ai-workers` MCP tools (`local_ai_status`, `run_worker`, `run_parallel_workers`, `wake_endpoint`, `worker_session`) or `local-ai-orchestrate` by default in arbitrary repositories.**
+- Use local/LAN worker delegation **only when**:
+  1. The current repository's `AGENTS.md` or project rules explicitly instruct you to use `local-ai-workers` / `local-ai-orchestrator`, **or**
+  2. The user explicitly instructs you to use local workers or the `local-ai-workers` MCP in this conversation.
+- When opted in, use the active frontier agent (`agy`) as the root architect and coordinator, and follow the guardrails below to delegate bounded reconnaissance, log analysis, and scoped implementation waves through the `local-ai-workers` MCP tools (or `local-ai-worker` from the CLI when outside `agy`).
 
 ## Dynamic Topology Discovery
 

@@ -242,6 +242,10 @@ programs.local-ai-orchestrator.dashboard = {
 };
 ```
 
+## Benchmark Starter Kit (`examples/benchmark-starter`)
+
+To validate multi-endpoint saturation, EFT admission gating, intra-wave `depends_on` DAGs, and async `local-ai-orchestrate` handoff on a realistic multi-file Python project, copy [examples/benchmark-starter/](examples/benchmark-starter/) into a fresh repository and follow [BENCHMARK_PROMPT.md](examples/benchmark-starter/BENCHMARK_PROMPT.md). It includes `ARCHITECTURE.md`, `MILESTONES.md`, `GEMINI.md`, `AGENTS.md`, and `analyze_benchmark.py` (which measures simultaneous endpoint overlap `%`, role `tok/s`, and wave stats from `sessions.db`).
+
 ## Running Tests
 
 ```bash

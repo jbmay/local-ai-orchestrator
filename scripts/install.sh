@@ -16,8 +16,9 @@ AGENTS_SKILLS_DIR="$HOME/.agents/skills"
 
 PI_PROMPTS_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/prompts"
 OPENCODE_COMMANDS_DIR="$XDG_CONFIG/opencode/commands"
+INSTALL_GLOBAL_RULES="${LOCAL_AI_INSTALL_GLOBAL_RULES:-0}"
 
-mkdir -p "$BIN_DIR" "$(dirname "$CONFIG_FILE")" "$PLUGIN_DIR/rules" "$PLUGIN_DIR/skills/local-ai-orchestrator" \
+mkdir -p "$BIN_DIR" "$(dirname "$CONFIG_FILE")" "$PLUGIN_DIR/skills/local-ai-orchestrator" \
   "$OPENCODE_AGENTS_DIR" "$OPENCODE_COMMANDS_DIR" "$PI_PROMPTS_DIR" \
   "$AGENTS_SKILLS_DIR/local-ai-orchestrator" "$AGENTS_SKILLS_DIR/pi-read-only-scout" "$AGENTS_SKILLS_DIR/agy-delegate"
 
@@ -36,7 +37,12 @@ done
 
 # Install agy plugin files and skills
 ln -sfn "$REPO_ROOT/plugin.json" "$PLUGIN_DIR/plugin.json"
-ln -sfn "$REPO_ROOT/rules/AGENTS.md" "$PLUGIN_DIR/rules/AGENTS.md"
+if [ "$INSTALL_GLOBAL_RULES" = "1" ]; then
+  mkdir -p "$PLUGIN_DIR/rules"
+  ln -sfn "$REPO_ROOT/rules/AGENTS.md" "$PLUGIN_DIR/rules/AGENTS.md"
+else
+  rm -f "$PLUGIN_DIR/rules/AGENTS.md"
+fi
 ln -sfn "$REPO_ROOT/skills/local-ai-orchestrator/SKILL.md" "$PLUGIN_DIR/skills/local-ai-orchestrator/SKILL.md"
 ln -sfn "$REPO_ROOT/skills/local-ai-orchestrator/SKILL.md" "$AGENTS_SKILLS_DIR/local-ai-orchestrator/SKILL.md"
 ln -sfn "$REPO_ROOT/skills/pi-read-only-scout/SKILL.md" "$AGENTS_SKILLS_DIR/pi-read-only-scout/SKILL.md"
@@ -60,7 +66,7 @@ else
 fi
 
 # Register MCP server and plugin import manifest in ~/.gemini/config using Python 3 stdlib
-python3 - "$GEMINI_CONFIG_DIR" "$BIN_DIR/local-ai-mcp" <<'PY'
+python3 - "$GEMINI_CONFIG_DIR" "$BIN_DIR/local-ai-mcp" "$INSTALL_GLOBAL_RULES" <<'PY'
 import datetime
 import json
 import sys
@@ -68,6 +74,7 @@ from pathlib import Path
 
 gemini_dir = Path(sys.argv[1])
 mcp_cmd = sys.argv[2]
+install_global_rules = sys.argv[3] == "1"
 
 mcp_path = gemini_dir / "mcp_config.json"
 mcp_data = json.loads(mcp_path.read_text(encoding="utf-8")) if mcp_path.is_file() and mcp_path.stat().st_size else {}
@@ -85,12 +92,13 @@ existing_ts = next(
     (item.get("importedAt") for item in manifest_data.get("imports", []) if item.get("name") == "local-ai-orchestrator"),
     datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 )
+components = ["rules", "skills"] if install_global_rules else ["skills"]
 imports.append(
     {
         "name": "local-ai-orchestrator",
         "source": "local",
         "importedAt": existing_ts,
-        "components": ["rules", "skills"],
+        "components": components,
     }
 )
 manifest_data["imports"] = imports
