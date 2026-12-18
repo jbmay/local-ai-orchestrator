@@ -88,7 +88,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     effort = args.effort or role.default_effort
-    timeout_seconds = args.timeout or (300 if role.is_scout else 600)
+    default_timeout = role.timeout_seconds or cfg.default_timeout_seconds
+    timeout_seconds = max(
+        30,
+        min(args.timeout if args.timeout is not None else default_timeout, cfg.max_timeout_seconds),
+    )
 
     if not args.no_wake and endpoint.wake is not None:
         wake_ok, wake_msg = ensure_endpoint_awake(endpoint)
@@ -96,7 +100,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Wake pre-flight failed: {wake_msg}", file=sys.stderr)
             return 1
 
-    warm_ok, warm_msg = prewarm_model(endpoint, role.model, timeout_seconds)
+    warm_ok, warm_msg = prewarm_model(
+        endpoint,
+        role.model,
+        min(cfg.prewarm_timeout_seconds, cfg.max_timeout_seconds),
+    )
     if not warm_ok:
         print(warm_msg, file=sys.stderr)
         return 1
@@ -110,6 +118,7 @@ def main(argv: list[str] | None = None) -> int:
         effort=effort,
         timeout_seconds=timeout_seconds,
         max_output_chars=cfg.max_output_chars,
+        provider_timeout_seconds=cfg.provider_timeout_seconds,
     )
     print(result["output"])
     return 0 if result["ok"] else (int(result["exit_code"]) or 1)

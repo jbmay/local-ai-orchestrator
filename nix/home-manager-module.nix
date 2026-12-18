@@ -174,6 +174,7 @@ let
             "low"
             "medium"
             "high"
+            "xhigh"
           ];
           default = "medium";
           description = "Default reasoning effort level for this role.";
@@ -192,6 +193,11 @@ let
           type = lib.types.nullOr lib.types.str;
           default = null;
           description = "Optional custom system instructions override for Pi/SDK backends.";
+        };
+        timeout_seconds = lib.mkOption {
+          type = lib.types.nullOr lib.types.int;
+          default = null;
+          description = "Optional per-role default execution timeout in seconds (falls back to defaultTimeoutSeconds).";
         };
       };
     }
@@ -238,12 +244,18 @@ let
         opencode_agent
         description
         system_instructions
+        timeout_seconds
         ;
     };
 
-  configData = {
+  configData = stripNulls {
     default_backend = cfg.defaultBackend;
     max_output_chars = cfg.maxOutputChars;
+    default_timeout_seconds = cfg.defaultTimeoutSeconds;
+    max_timeout_seconds = cfg.maxTimeoutSeconds;
+    prewarm_timeout_seconds = cfg.prewarmTimeoutSeconds;
+    provider_timeout_seconds = cfg.providerTimeoutSeconds;
+    state_db = cfg.stateDbPath;
     endpoints = lib.mapAttrs (_: normalizeEndpoint) cfg.endpoints;
     roles = lib.mapAttrs (_: normalizeRole) cfg.roles;
   };
@@ -292,7 +304,7 @@ let
     options = {
       baseURL = p.baseUrl;
       apiKey = p.apiKey;
-      timeout = 1800000;
+      timeout = cfg.providerTimeoutSeconds * 1000;
     };
     models = lib.mapAttrs (
       _: m:
@@ -317,6 +329,7 @@ let
           low.reasoningEffort = "low";
           medium.reasoningEffort = "medium";
           high.reasoningEffort = "high";
+          xhigh.reasoningEffort = "xhigh";
         };
       }
     ) p.models;
@@ -347,6 +360,12 @@ let
   builtPackages = mkPackages pkgs {
     inherit (cfg) pythonPackage extraRuntimePackages agyPackage;
   };
+
+  effectiveMcpClientTimeout =
+    if cfg.mcpClientTimeoutSeconds != null then
+      cfg.mcpClientTimeoutSeconds
+    else
+      cfg.maxTimeoutSeconds + 60;
 in
 {
   options.programs.local-ai-orchestrator = {
@@ -366,6 +385,42 @@ in
       type = lib.types.int;
       default = 12000;
       description = "Maximum sanitized output characters returned per MCP tool response.";
+    };
+
+    defaultTimeoutSeconds = lib.mkOption {
+      type = lib.types.int;
+      default = 1800;
+      description = "Default execution timeout in seconds for MCP/CLI worker runs.";
+    };
+
+    maxTimeoutSeconds = lib.mkOption {
+      type = lib.types.int;
+      default = 3600;
+      description = "Maximum allowed execution timeout in seconds for MCP/CLI worker runs.";
+    };
+
+    prewarmTimeoutSeconds = lib.mkOption {
+      type = lib.types.int;
+      default = 600;
+      description = "Maximum seconds to wait for a llama-swap model pre-warm request.";
+    };
+
+    providerTimeoutSeconds = lib.mkOption {
+      type = lib.types.int;
+      default = 3600;
+      description = "Per-request HTTP timeout in seconds configured on generated OpenCode providers.";
+    };
+
+    mcpClientTimeoutSeconds = lib.mkOption {
+      type = lib.types.nullOr lib.types.int;
+      default = null;
+      description = "Client-side MCP tool-call timeout (timeoutSeconds) written to ~/.gemini/config/mcp_config.json (defaults to maxTimeoutSeconds + 60; set to -1 to disable client timeout).";
+    };
+
+    stateDbPath = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional path to the durable SQLite session state DB (defaults to ~/.local/state/local-ai-orchestrator/sessions.db).";
     };
 
     pythonPackage = lib.mkOption {
@@ -504,8 +559,9 @@ in
               fi
               ${pkgs.jq}/bin/jq -n --argjson existing "$existing_mcp" \
                 --arg cmd "${builtPackages.local-ai-mcp}/bin/local-ai-mcp" \
+                --argjson timeout ${toString effectiveMcpClientTimeout} \
                 '$existing | .mcpServers = ((.mcpServers // {}) + {
-                  "local-ai-workers": { command: $cmd, args: [] }
+                  "local-ai-workers": { command: $cmd, args: [], timeoutSeconds: $timeout }
                 })' > "$mcp_tmp"
               ${pkgs.coreutils}/bin/chmod 644 "$mcp_tmp"
               if ! ${pkgs.diffutils}/bin/cmp -s "$mcp_tmp" "$mcp_target"; then

@@ -27,3 +27,11 @@ Use the active frontier agent (`agy`) as the root architect and coordinator, and
   3. Explicit scope boundaries (read-only for scout roles; no commits/pushes/unrelated edits for edit roles; never start lingering background servers in shell commands).
 - Enforce concise structured summaries (`## Findings` or `## Changes`, `## Commands Run`, `## Blockers`) so verbose local reasoning does not bloat the coordinator's context window.
 - Never call `agy-delegate` from inside `agy` (use `agy-delegate` only from Pi or OpenCode when escalating back up to Gemini).
+
+## Timeout & Disconnect Recovery
+
+- A client-side MCP timeout (`context deadline exceeded`) or disconnect does **not** cancel already-running local workers on the MCP server; they continue executing until completion or the server-side `timeout_seconds` limit, and session state/output is persisted in SQLite.
+- Before retrying or spawning a replacement worker after any timeout or disconnect:
+  1. Call `worker_session(action="list")` or `local_ai_status` and inspect `sessions.active` and `sessions.recent`.
+  2. If the previous worker is still active (`status` is `"running"` or `"orphaned_running"`), **do not spawn another `edit` worker touching overlapping files** — call `worker_session(action="attach", session_id=...)` to reconnect and wait for its full output and metrics, or `worker_session(action="cancel", session_id=...)` to stop a stuck worker.
+  3. If the worker already finished while disconnected, `worker_session(action="attach", session_id=...)` immediately returns its full persisted output and metrics; if the MCP server restarted mid-flight (`status="orphaned"`), check `git status` / `git diff` in the target repo before dispatching follow-up work.

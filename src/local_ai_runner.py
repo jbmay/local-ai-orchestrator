@@ -9,12 +9,14 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from local_ai_config import (
     BACKENDS,
@@ -291,7 +293,7 @@ def prewarm_model(endpoint: EndpointConfig, model_id: str, timeout_seconds: int)
         return True, "ready"
 
     encoded = urllib.parse.quote(model_id, safe="")
-    wait_timeout = max(10, min(timeout_seconds, 180))
+    wait_timeout = max(10, int(timeout_seconds))
     path = endpoint.prewarm_path.replace("{model}", encoded)
     if not path.startswith("/"):
         path = "/" + path
@@ -342,7 +344,174 @@ def _clean_subprocess_env() -> dict[str, str]:
     return env
 
 
-def build_opencode_provider_overlay(role: RoleConfig, endpoint: EndpointConfig) -> dict[str, Any]:
+def _empty_metrics() -> dict[str, int | None]:
+    return {
+        "turns": None,
+        "tool_calls": None,
+        "input_tokens": None,
+        "output_tokens": None,
+        "reasoning_tokens": None,
+        "cached_tokens": None,
+        "total_tokens": None,
+    }
+
+
+def _add_opt_int(current: int | None, delta: Any) -> int | None:
+    if isinstance(delta, bool) or not isinstance(delta, (int, float)):
+        return current
+    val = int(delta)
+    return val if current is None else current + val
+
+
+def _finalize_token_metrics(metrics: dict[str, int | None]) -> dict[str, int | None]:
+    if metrics["total_tokens"] is None:
+        parts = [
+            v
+            for v in (metrics["input_tokens"], metrics["output_tokens"], metrics["reasoning_tokens"])
+            if v is not None
+        ]
+        if parts:
+            metrics["total_tokens"] = sum(parts)
+    return metrics
+
+
+def _parse_opencode_jsonl(raw_stdout: str) -> tuple[str, dict[str, int | None]]:
+    """Parse ``opencode run --format json`` JSONL output into text + session metrics."""
+    metrics = _empty_metrics()
+    text_parts: list[str] = []
+    parsed_events = 0
+    turns = 0
+    tool_calls = 0
+
+    for raw_line in raw_stdout.splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        parsed_events += 1
+        ev_type = str(event.get("type") or "")
+        part = event.get("part") if isinstance(event.get("part"), dict) else {}
+
+        if ev_type == "text":
+            chunk = part.get("text") if isinstance(part.get("text"), str) else event.get("text")
+            if isinstance(chunk, str) and chunk:
+                text_parts.append(chunk)
+        elif ev_type == "tool_use":
+            tool_calls += 1
+        elif ev_type == "step_finish":
+            turns += 1
+            tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else event.get("tokens")
+            if isinstance(tokens, dict):
+                metrics["input_tokens"] = _add_opt_int(
+                    metrics["input_tokens"], tokens.get("input", tokens.get("inputTokens"))
+                )
+                metrics["output_tokens"] = _add_opt_int(
+                    metrics["output_tokens"], tokens.get("output", tokens.get("outputTokens"))
+                )
+                metrics["reasoning_tokens"] = _add_opt_int(
+                    metrics["reasoning_tokens"], tokens.get("reasoning", tokens.get("reasoningTokens"))
+                )
+                cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+                metrics["cached_tokens"] = _add_opt_int(
+                    metrics["cached_tokens"], cache.get("read", tokens.get("cacheRead"))
+                )
+                metrics["total_tokens"] = _add_opt_int(
+                    metrics["total_tokens"], tokens.get("total", tokens.get("totalTokens"))
+                )
+
+    if parsed_events == 0:
+        return raw_stdout, metrics
+
+    if turns > 0:
+        metrics["turns"] = turns
+    metrics["tool_calls"] = tool_calls
+    _finalize_token_metrics(metrics)
+    combined_text = "".join(text_parts).strip() if text_parts else raw_stdout
+    return combined_text, metrics
+
+
+def _parse_pi_jsonl(raw_stdout: str) -> tuple[str, dict[str, int | None]]:
+    """Parse ``pi --mode json`` JSONL output into final assistant text + session metrics."""
+    metrics = _empty_metrics()
+    assistant_texts: list[str] = []
+    parsed_events = 0
+    turns = 0
+    tool_calls = 0
+
+    for raw_line in raw_stdout.splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        parsed_events += 1
+        ev_type = str(event.get("type") or "")
+
+        if ev_type == "message_end":
+            msg = event.get("message") if isinstance(event.get("message"), dict) else {}
+            if msg.get("role") == "assistant":
+                turns += 1
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    assistant_texts.append(content)
+                elif isinstance(content, list):
+                    msg_parts: list[str] = []
+                    for block in content:
+                        if not isinstance(block, dict):
+                            continue
+                        btype = str(block.get("type") or "")
+                        if btype == "text" and isinstance(block.get("text"), str):
+                            msg_parts.append(block["text"])
+                        elif btype in ("toolCall", "tool_use", "tool-call"):
+                            tool_calls += 1
+                    joined = "".join(msg_parts).strip()
+                    if joined:
+                        assistant_texts.append(joined)
+
+                usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else event.get("usage")
+                if isinstance(usage, dict):
+                    metrics["input_tokens"] = _add_opt_int(
+                        metrics["input_tokens"], usage.get("input", usage.get("inputTokens"))
+                    )
+                    metrics["output_tokens"] = _add_opt_int(
+                        metrics["output_tokens"], usage.get("output", usage.get("outputTokens"))
+                    )
+                    metrics["cached_tokens"] = _add_opt_int(
+                        metrics["cached_tokens"], usage.get("cacheRead", usage.get("cachedTokens"))
+                    )
+                    metrics["total_tokens"] = _add_opt_int(
+                        metrics["total_tokens"], usage.get("totalTokens", usage.get("total"))
+                    )
+        elif ev_type == "tool_execution_start":
+            # Only count here if assistant content didn't already carry toolCall blocks.
+            pass
+
+    if parsed_events == 0:
+        return raw_stdout, metrics
+
+    if turns > 0:
+        metrics["turns"] = turns
+    metrics["tool_calls"] = tool_calls
+    _finalize_token_metrics(metrics)
+    final_text = assistant_texts[-1] if assistant_texts else raw_stdout
+    return final_text, metrics
+
+
+def build_opencode_provider_overlay(
+    role: RoleConfig,
+    endpoint: EndpointConfig,
+    effort: str | None = None,
+    provider_timeout_seconds: int = 3600,
+) -> dict[str, Any]:
     model_entry: dict[str, Any] = {
         "name": f"{role.model} ({endpoint.name})",
         "tool_call": True,
@@ -357,7 +526,10 @@ def build_opencode_provider_overlay(role: RoleConfig, endpoint: EndpointConfig) 
             "low": {"reasoningEffort": "low"},
             "medium": {"reasoningEffort": "medium"},
             "high": {"reasoningEffort": "high"},
+            "xhigh": {"reasoningEffort": "xhigh"},
         }
+        if effort:
+            model_entry["options"] = {"reasoningEffort": effort}
     return {
         "small_model": role.model_spec,
         "provider": {
@@ -367,7 +539,7 @@ def build_opencode_provider_overlay(role: RoleConfig, endpoint: EndpointConfig) 
                 "options": {
                     "baseURL": endpoint.openai_base_url,
                     "apiKey": endpoint.resolved_api_key(),
-                    "timeout": 1800000,
+                    "timeout": max(30, int(provider_timeout_seconds)) * 1000,
                 },
                 "models": {role.model: model_entry},
             }
@@ -385,6 +557,129 @@ def _deep_merge_dicts(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str
     return merged
 
 
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    """Terminate a child process and its process group gracefully, then force-kill if needed."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            return
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_managed_subprocess(
+    *,
+    runner_name: str,
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    timeout_seconds: int,
+    max_output_chars: int,
+    parser: Callable[[str], tuple[str, dict[str, int | None]]],
+    role_name: str,
+    cancel_event: threading.Event | None = None,
+    on_process_start: Callable[[int | None, Callable[[], None]], None] | None = None,
+) -> dict[str, Any]:
+    if cancel_event is not None and cancel_event.is_set():
+        return {
+            "ok": False,
+            "exit_code": 130,
+            "cancelled": True,
+            "duration_s": 0.0,
+            "metrics": _empty_metrics(),
+            "output": "Cancelled before start.",
+        }
+
+    started = time.monotonic()
+    proc: subprocess.Popen[str] | None = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        if on_process_start is not None:
+            on_process_start(proc.pid, lambda p=proc: _kill_process_group(p))
+
+        raw_stdout, raw_stderr = proc.communicate(timeout=timeout_seconds)
+        duration = round(time.monotonic() - started, 2)
+        parsed_text, metrics = parser(raw_stdout or "")
+
+        if cancel_event is not None and cancel_event.is_set():
+            return {
+                "ok": False,
+                "exit_code": 130,
+                "cancelled": True,
+                "duration_s": duration,
+                "metrics": metrics,
+                "output": sanitize_output(parsed_text or "Cancelled by coordinator.", max_output_chars),
+            }
+
+        stdout = sanitize_output(parsed_text, max_output_chars)
+        stderr = sanitize_output(raw_stderr or "", max_chars=4000)
+
+        if proc.returncode == 0:
+            body = stdout or stderr or "(no output)"
+            return {"ok": True, "exit_code": 0, "duration_s": duration, "metrics": metrics, "output": body}
+
+        combined = "\n\n".join(part for part in (stdout, f"stderr:\n{stderr}" if stderr else "") if part)
+        return {
+            "ok": False,
+            "exit_code": proc.returncode,
+            "duration_s": duration,
+            "metrics": metrics,
+            "output": sanitize_output(
+                combined or f"{runner_name} exited with status {proc.returncode}", max_output_chars
+            ),
+        }
+    except subprocess.TimeoutExpired:
+        duration = round(time.monotonic() - started, 2)
+        if proc is not None:
+            _kill_process_group(proc)
+            try:
+                proc.communicate(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+        return {
+            "ok": False,
+            "exit_code": 124,
+            "duration_s": duration,
+            "metrics": _empty_metrics(),
+            "output": f"Timed out after {timeout_seconds}s running role '{role_name}' on {runner_name}.",
+        }
+    except Exception as exc:  # noqa: BLE001
+        duration = round(time.monotonic() - started, 2)
+        if proc is not None and proc.poll() is None:
+            _kill_process_group(proc)
+        return {
+            "ok": False,
+            "exit_code": 1,
+            "duration_s": duration,
+            "metrics": _empty_metrics(),
+            "output": f"Failed to execute {runner_name}: {exc}",
+        }
+
+
 def run_opencode(
     role: RoleConfig,
     endpoint: EndpointConfig,
@@ -393,12 +688,16 @@ def run_opencode(
     effort: str,
     timeout_seconds: int,
     max_output_chars: int = 12000,
+    provider_timeout_seconds: int = 3600,
+    cancel_event: threading.Event | None = None,
+    on_process_start: Callable[[int | None, Callable[[], None]], None] | None = None,
 ) -> dict[str, Any]:
     if effort not in EFFORT_LEVELS:
         return {
             "ok": False,
             "exit_code": 2,
             "duration_s": 0.0,
+            "metrics": _empty_metrics(),
             "output": f"Invalid reasoning_effort '{effort}'; expected one of {EFFORT_LEVELS}.",
         }
     if not shutil.which("opencode"):
@@ -406,6 +705,7 @@ def run_opencode(
             "ok": False,
             "exit_code": 127,
             "duration_s": 0.0,
+            "metrics": _empty_metrics(),
             "output": "OpenCode CLI ('opencode') was not found in PATH.",
         }
 
@@ -420,7 +720,12 @@ def run_opencode(
         except json.JSONDecodeError:
             pass
 
-    overlay = build_opencode_provider_overlay(role, endpoint)
+    overlay = build_opencode_provider_overlay(
+        role,
+        endpoint,
+        effort=effort,
+        provider_timeout_seconds=provider_timeout_seconds,
+    )
     merged_cfg = _deep_merge_dicts(existing_cfg, overlay)
     env["OPENCODE_CONFIG_CONTENT"] = json.dumps(merged_cfg, separators=(",", ":"))
 
@@ -431,57 +736,24 @@ def run_opencode(
         role.opencode_agent,
         "-m",
         role.model_spec,
-        "--title",
-        role.name,
-        "--dir",
-        str(cwd),
+        "--format",
+        "json",
+        "--",
+        format_worker_prompt(prompt, is_scout=role.is_scout),
     ]
-    if role.reasoning:
-        cmd.extend(["--variant", effort])
-    cmd.extend(["--", format_worker_prompt(prompt, is_scout=role.is_scout)])
 
-    started = time.monotonic()
-    try:
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            env=env,
-            check=False,
-        )
-        duration = round(time.monotonic() - started, 2)
-        stdout = sanitize_output(proc.stdout, max_output_chars)
-        stderr = sanitize_output(proc.stderr, max_chars=4000)
-
-        if proc.returncode == 0:
-            body = stdout or stderr or "(no output)"
-            return {"ok": True, "exit_code": 0, "duration_s": duration, "output": body}
-
-        combined = "\n\n".join(part for part in (stdout, f"stderr:\n{stderr}" if stderr else "") if part)
-        return {
-            "ok": False,
-            "exit_code": proc.returncode,
-            "duration_s": duration,
-            "output": sanitize_output(combined or f"opencode exited with status {proc.returncode}", max_output_chars),
-        }
-    except subprocess.TimeoutExpired:
-        duration = round(time.monotonic() - started, 2)
-        return {
-            "ok": False,
-            "exit_code": 124,
-            "duration_s": duration,
-            "output": f"Timed out after {timeout_seconds}s running role '{role.name}' on opencode.",
-        }
-    except Exception as exc:  # noqa: BLE001
-        duration = round(time.monotonic() - started, 2)
-        return {
-            "ok": False,
-            "exit_code": 1,
-            "duration_s": duration,
-            "output": f"Failed to execute opencode: {exc}",
-        }
+    return _run_managed_subprocess(
+        runner_name="opencode",
+        cmd=cmd,
+        cwd=cwd,
+        env=env,
+        timeout_seconds=timeout_seconds,
+        max_output_chars=max_output_chars,
+        parser=_parse_opencode_jsonl,
+        role_name=role.name,
+        cancel_event=cancel_event,
+        on_process_start=on_process_start,
+    )
 
 
 def _pi_models_has_target(agent_dir: Path, provider: str, model_id: str, expected_base_url: str) -> bool:
@@ -534,12 +806,15 @@ def run_pi(
     effort: str,
     timeout_seconds: int,
     max_output_chars: int = 12000,
+    cancel_event: threading.Event | None = None,
+    on_process_start: Callable[[int | None, Callable[[], None]], None] | None = None,
 ) -> dict[str, Any]:
     if effort not in EFFORT_LEVELS:
         return {
             "ok": False,
             "exit_code": 2,
             "duration_s": 0.0,
+            "metrics": _empty_metrics(),
             "output": f"Invalid reasoning_effort '{effort}'; expected one of {EFFORT_LEVELS}.",
         }
     if not shutil.which("pi"):
@@ -547,6 +822,7 @@ def run_pi(
             "ok": False,
             "exit_code": 127,
             "duration_s": 0.0,
+            "metrics": _empty_metrics(),
             "output": "Pi CLI ('pi') was not found in PATH.",
         }
 
@@ -573,7 +849,7 @@ def run_pi(
             "-p",
             "--no-session",
             "--mode",
-            "text",
+            "json",
             "--no-mcp",
             "--no-extensions",
             "--no-skills",
@@ -596,48 +872,18 @@ def run_pi(
             cmd.extend(["--skill", str(pi_scout_skill)])
         cmd.extend(["--", format_worker_prompt(prompt, is_scout=role.is_scout)])
 
-        started = time.monotonic()
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
+        return _run_managed_subprocess(
+            runner_name="pi",
+            cmd=cmd,
+            cwd=cwd,
             env=env,
-            check=False,
+            timeout_seconds=timeout_seconds,
+            max_output_chars=max_output_chars,
+            parser=_parse_pi_jsonl,
+            role_name=role.name,
+            cancel_event=cancel_event,
+            on_process_start=on_process_start,
         )
-        duration = round(time.monotonic() - started, 2)
-        stdout = sanitize_output(proc.stdout, max_output_chars)
-        stderr = sanitize_output(proc.stderr, max_chars=4000)
-
-        if proc.returncode == 0:
-            body = stdout or stderr or "(no output)"
-            return {"ok": True, "exit_code": 0, "duration_s": duration, "output": body}
-
-        combined = "\n\n".join(part for part in (stdout, f"stderr:\n{stderr}" if stderr else "") if part)
-        return {
-            "ok": False,
-            "exit_code": proc.returncode,
-            "duration_s": duration,
-            "output": sanitize_output(combined or f"pi exited with status {proc.returncode}", max_output_chars),
-        }
-    except subprocess.TimeoutExpired:
-        duration = round(time.monotonic() - started, 2)
-        return {
-            "ok": False,
-            "exit_code": 124,
-            "duration_s": duration,
-            "output": f"Timed out after {timeout_seconds}s running role '{role.name}' on pi.",
-        }
-    except Exception as exc:  # noqa: BLE001
-        duration = round(time.monotonic() - started, 2)
-        return {
-            "ok": False,
-            "exit_code": 1,
-            "duration_s": duration,
-            "output": f"Failed to execute pi: {exc}",
-        }
     finally:
         if tmp_dir_obj is not None:
             tmp_dir_obj.cleanup()
@@ -882,13 +1128,25 @@ def run_sdk(
     effort: str,
     timeout_seconds: int,
     max_output_chars: int = 12000,
+    cancel_event: threading.Event | None = None,
+    on_process_start: Callable[[int | None, Callable[[], None]], None] | None = None,
 ) -> dict[str, Any]:
     if effort not in EFFORT_LEVELS:
         return {
             "ok": False,
             "exit_code": 2,
             "duration_s": 0.0,
+            "metrics": _empty_metrics(),
             "output": f"Invalid reasoning_effort '{effort}'; expected one of {EFFORT_LEVELS}.",
+        }
+    if cancel_event is not None and cancel_event.is_set():
+        return {
+            "ok": False,
+            "exit_code": 130,
+            "cancelled": True,
+            "duration_s": 0.0,
+            "metrics": _empty_metrics(),
+            "output": "Cancelled before start.",
         }
 
     try:
@@ -900,12 +1158,13 @@ def run_sdk(
             LocalOpenAIAgentConfig,
         )
         from google.antigravity.hooks import policy
-        from google.antigravity.types import BudgetConfig
+        from google.antigravity.types import BudgetConfig, StepSource
     except ImportError as exc:
         return {
             "ok": False,
             "exit_code": 127,
             "duration_s": 0.0,
+            "metrics": _empty_metrics(),
             "output": (
                 f"google.antigravity Python SDK is not available ({exc}). "
                 "Run 'local-ai-sdk-install' or add the SDK environment to PYTHONPATH."
@@ -925,7 +1184,11 @@ def run_sdk(
     save_dir = tempfile.mkdtemp(prefix="local-ai-sdk-")
     started = time.monotonic()
 
-    async def _execute() -> str:
+    async def _execute() -> tuple[str, dict[str, int | None]]:
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        if on_process_start is not None and task is not None:
+            on_process_start(None, lambda l=loop, t=task: l.call_soon_threadsafe(t.cancel))
         config_kwargs: dict[str, Any] = {
             "model": role.model,
             "base_url": endpoint.openai_base_url,
@@ -949,20 +1212,69 @@ def run_sdk(
         config = LocalOpenAIAgentConfig(**config_kwargs)
         async with Agent(config) as sdk_agent:
             response = await sdk_agent.chat(formatted_prompt)
-            return await response.text()
+            text = await response.text()
+            metrics = _empty_metrics()
+            try:
+                conv = sdk_agent.conversation
+                if not text and getattr(conv, "last_response", ""):
+                    text = conv.last_response
+                usage = getattr(conv, "total_usage", None)
+                if usage is not None:
+                    metrics["input_tokens"] = getattr(usage, "prompt_token_count", None)
+                    metrics["output_tokens"] = getattr(usage, "candidates_token_count", None)
+                    metrics["reasoning_tokens"] = getattr(usage, "thoughts_token_count", None)
+                    metrics["cached_tokens"] = getattr(usage, "cached_content_token_count", None)
+                    metrics["total_tokens"] = getattr(usage, "total_token_count", None)
+                    _finalize_token_metrics(metrics)
+                history = getattr(conv, "history", None) or []
+                model_step_indices: set[int] = set()
+                model_steps_no_idx = 0
+                seen_tool_ids: set[str] = set()
+                anon_tool_calls = 0
+                for step in history:
+                    if getattr(step, "source", None) == StepSource.MODEL:
+                        s_idx = getattr(step, "step_index", None)
+                        if isinstance(s_idx, int):
+                            model_step_indices.add(s_idx)
+                        else:
+                            model_steps_no_idx += 1
+                    for call in getattr(step, "tool_calls", None) or []:
+                        cid = getattr(call, "id", None)
+                        if cid:
+                            seen_tool_ids.add(str(cid))
+                        else:
+                            anon_tool_calls += 1
+                turns = len(model_step_indices) + model_steps_no_idx
+                if turns > 0:
+                    metrics["turns"] = turns
+                metrics["tool_calls"] = len(seen_tool_ids) + anon_tool_calls
+            except Exception:  # noqa: BLE001
+                pass
+            return text, metrics
 
     try:
-        raw_text = asyncio.run(asyncio.wait_for(_execute(), timeout=float(timeout_seconds)))
+        raw_text, metrics = asyncio.run(asyncio.wait_for(_execute(), timeout=float(timeout_seconds)))
         duration = round(time.monotonic() - started, 2)
         output = sanitize_output(raw_text or "(no output)", max_output_chars)
-        return {"ok": True, "exit_code": 0, "duration_s": duration, "output": output}
+        return {"ok": True, "exit_code": 0, "duration_s": duration, "metrics": metrics, "output": output}
     except asyncio.TimeoutError:
         duration = round(time.monotonic() - started, 2)
         return {
             "ok": False,
             "exit_code": 124,
             "duration_s": duration,
+            "metrics": _empty_metrics(),
             "output": f"Timed out after {timeout_seconds}s running role '{role.name}' on sdk.",
+        }
+    except asyncio.CancelledError:
+        duration = round(time.monotonic() - started, 2)
+        return {
+            "ok": False,
+            "exit_code": 130,
+            "cancelled": True,
+            "duration_s": duration,
+            "metrics": _empty_metrics(),
+            "output": "Cancelled by coordinator.",
         }
     except Exception as exc:  # noqa: BLE001
         duration = round(time.monotonic() - started, 2)
@@ -970,6 +1282,7 @@ def run_sdk(
             "ok": False,
             "exit_code": 1,
             "duration_s": duration,
+            "metrics": _empty_metrics(),
             "output": sanitize_output(f"SDK runner failed for '{role.name}': {exc}", max_output_chars),
         }
     finally:
@@ -985,17 +1298,52 @@ def run_worker_backend(
     effort: str,
     timeout_seconds: int,
     max_output_chars: int = 12000,
+    provider_timeout_seconds: int = 3600,
+    cancel_event: threading.Event | None = None,
+    on_process_start: Callable[[int | None, Callable[[], None]], None] | None = None,
 ) -> dict[str, Any]:
     if backend == "opencode":
-        return run_opencode(role, endpoint, prompt, cwd, effort, timeout_seconds, max_output_chars)
+        return run_opencode(
+            role,
+            endpoint,
+            prompt,
+            cwd,
+            effort,
+            timeout_seconds,
+            max_output_chars,
+            provider_timeout_seconds=provider_timeout_seconds,
+            cancel_event=cancel_event,
+            on_process_start=on_process_start,
+        )
     if backend == "pi":
-        return run_pi(role, endpoint, prompt, cwd, effort, timeout_seconds, max_output_chars)
+        return run_pi(
+            role,
+            endpoint,
+            prompt,
+            cwd,
+            effort,
+            timeout_seconds,
+            max_output_chars,
+            cancel_event=cancel_event,
+            on_process_start=on_process_start,
+        )
     if backend == "sdk":
-        return run_sdk(role, endpoint, prompt, cwd, effort, timeout_seconds, max_output_chars)
+        return run_sdk(
+            role,
+            endpoint,
+            prompt,
+            cwd,
+            effort,
+            timeout_seconds,
+            max_output_chars,
+            cancel_event=cancel_event,
+            on_process_start=on_process_start,
+        )
     return {
         "ok": False,
         "exit_code": 2,
         "duration_s": 0.0,
+        "metrics": _empty_metrics(),
         "output": f"Unsupported backend: {backend!r}",
     }
 
@@ -1020,6 +1368,7 @@ def build_status_report(cfg: OrchestratorConfig) -> dict[str, Any]:
             "max_tokens": role.max_tokens,
             "default_effort": role.default_effort,
             "opencode_agent": role.opencode_agent,
+            "timeout_seconds": role.timeout_seconds or cfg.default_timeout_seconds,
             "description": role.description,
         }
         for role_name, role in cfg.roles.items()
@@ -1028,6 +1377,12 @@ def build_status_report(cfg: OrchestratorConfig) -> dict[str, Any]:
         "config_path": str(cfg.config_path),
         "config_loaded": cfg.exists and cfg.load_error is None,
         "config_error": cfg.load_error,
+        "timeouts": {
+            "default_timeout_seconds": cfg.default_timeout_seconds,
+            "max_timeout_seconds": cfg.max_timeout_seconds,
+            "prewarm_timeout_seconds": cfg.prewarm_timeout_seconds,
+            "provider_timeout_seconds": cfg.provider_timeout_seconds,
+        },
         "backends": backend_status_summary(cfg.default_backend),
         "endpoints": endpoints_report,
         "roles": roles_report,

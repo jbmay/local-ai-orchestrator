@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])")
-EFFORT_LEVELS = ("low", "medium", "high")
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh")
 BACKENDS = ("opencode", "pi", "sdk")
 ENDPOINT_APIS = ("llama-swap", "openai")
 ROLE_MODES = ("read-only", "edit")
@@ -51,6 +51,15 @@ def default_pi_scout_skill_path() -> Path:
     if override:
         return Path(override).expanduser()
     return repo_root() / "skills" / "pi-read-only-scout" / "SKILL.md"
+
+
+def default_state_db_path() -> Path:
+    override = os.environ.get("LOCAL_AI_STATE_DB", "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+    return base / "local-ai-orchestrator" / "sessions.db"
 
 
 def sanitize_output(text: str, max_chars: int = 12000) -> str:
@@ -187,6 +196,7 @@ class RoleConfig:
     opencode_agent: str = "local-worker"
     description: str = ""
     system_instructions: str = ""
+    timeout_seconds: int | None = None
 
     @property
     def is_scout(self) -> bool:
@@ -203,6 +213,11 @@ class OrchestratorConfig:
     exists: bool
     default_backend: str = "opencode"
     max_output_chars: int = 12000
+    default_timeout_seconds: int = 1800
+    max_timeout_seconds: int = 3600
+    prewarm_timeout_seconds: int = 600
+    provider_timeout_seconds: int = 3600
+    state_db: Path = field(default_factory=default_state_db_path)
     endpoints: dict[str, EndpointConfig] = field(default_factory=dict)
     roles: dict[str, RoleConfig] = field(default_factory=dict)
     load_error: str | None = None
@@ -315,6 +330,30 @@ def parse_config_dict(raw: dict[str, Any], config_path: Path, exists: bool = Tru
         int(env_max_chars) if env_max_chars else int(raw.get("max_output_chars", 12000)),
     )
 
+    env_default_timeout = os.environ.get("LOCAL_AI_DEFAULT_TIMEOUT_SECONDS", "").strip()
+    default_timeout_seconds = max(
+        30,
+        int(env_default_timeout) if env_default_timeout else int(raw.get("default_timeout_seconds", 1800)),
+    )
+    env_max_timeout = os.environ.get("LOCAL_AI_MAX_TIMEOUT_SECONDS", "").strip()
+    max_timeout_seconds = max(
+        default_timeout_seconds,
+        int(env_max_timeout) if env_max_timeout else int(raw.get("max_timeout_seconds", 3600)),
+    )
+    env_prewarm_timeout = os.environ.get("LOCAL_AI_PREWARM_TIMEOUT_SECONDS", "").strip()
+    prewarm_timeout_seconds = max(
+        10,
+        int(env_prewarm_timeout) if env_prewarm_timeout else int(raw.get("prewarm_timeout_seconds", 600)),
+    )
+    env_provider_timeout = os.environ.get("LOCAL_AI_PROVIDER_TIMEOUT_SECONDS", "").strip()
+    provider_timeout_seconds = max(
+        30,
+        int(env_provider_timeout) if env_provider_timeout else int(raw.get("provider_timeout_seconds", 3600)),
+    )
+    env_state_db = os.environ.get("LOCAL_AI_STATE_DB", "").strip()
+    raw_state_db = env_state_db or raw.get("state_db")
+    state_db = Path(str(raw_state_db)).expanduser() if raw_state_db else default_state_db_path()
+
     raw_endpoints = raw.get("endpoints") or {}
     if not isinstance(raw_endpoints, dict):
         raise ValueError("'endpoints' must be a JSON object mapping endpoint names to configs.")
@@ -386,6 +425,13 @@ def parse_config_dict(raw: dict[str, Any], config_path: Path, exists: bool = Tru
         if not system_instructions:
             system_instructions = _default_system_instructions(role_name, mode, context_window)
 
+        raw_role_timeout = role_val.get("timeout_seconds")
+        role_timeout_seconds = (
+            max(30, min(int(raw_role_timeout), max_timeout_seconds))
+            if raw_role_timeout is not None
+            else None
+        )
+
         roles[role_name] = RoleConfig(
             name=role_name,
             endpoint=endpoint_name,
@@ -402,6 +448,7 @@ def parse_config_dict(raw: dict[str, Any], config_path: Path, exists: bool = Tru
             opencode_agent=opencode_agent,
             description=str(role_val.get("description") or "").strip(),
             system_instructions=system_instructions,
+            timeout_seconds=role_timeout_seconds,
         )
 
     return OrchestratorConfig(
@@ -409,6 +456,11 @@ def parse_config_dict(raw: dict[str, Any], config_path: Path, exists: bool = Tru
         exists=exists,
         default_backend=raw_backend,
         max_output_chars=max_output_chars,
+        default_timeout_seconds=default_timeout_seconds,
+        max_timeout_seconds=max_timeout_seconds,
+        prewarm_timeout_seconds=prewarm_timeout_seconds,
+        provider_timeout_seconds=provider_timeout_seconds,
+        state_db=state_db,
         endpoints=endpoints,
         roles=roles,
     )
