@@ -11,6 +11,7 @@ import os
 import secrets
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,8 +25,11 @@ from local_ai_config import (
     RoleConfig,
     __version__,
     check_role_dispatch_policy,
+    derive_project_name,
     effective_role_concurrency,
     load_config,
+    parent_session_id_from_env,
+    root_session_id_from_env,
     sanitize_output,
 )
 from local_ai_runner import (
@@ -38,6 +42,130 @@ from local_ai_sessions import SessionStore
 from local_ai_wake import ensure_endpoint_awake
 
 _WEIGHT_RANK = {"heavy": 0, "normal": 1, "light": 2}
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _task_prompt_preview(prompt: str, max_chars: int = 160) -> str:
+    compact = " ".join(str(prompt or "").strip().split())
+    if len(compact) <= max_chars:
+        return compact
+    return compact[: max_chars - 3].rstrip() + "..."
+
+
+def _resolve_slot_point(
+    k: int,
+    *,
+    base_dur: float,
+    base_tok_s: float | None,
+    contention_factor: float,
+    by_slots_numeric: dict[int, dict[str, Any]],
+) -> tuple[float, float | None, bool, int, float]:
+    """Return ``(normal_dur_s, est_tok_s, measured, samples, scale_vs_k1)`` for concurrency ``k``."""
+    slot_k = max(1, int(k))
+    c = max(0.0, float(contention_factor))
+
+    k1_entry = by_slots_numeric.get(1)
+    ref1_dur = float(k1_entry["ewma_duration_s"]) if (k1_entry and k1_entry.get("ewma_duration_s") is not None) else base_dur
+
+    if slot_k in by_slots_numeric and by_slots_numeric[slot_k].get("ewma_duration_s") is not None:
+        entry = by_slots_numeric[slot_k]
+        dur = max(0.05, float(entry["ewma_duration_s"]))
+        tok_raw = entry.get("ewma_tok_s")
+        tok_val = float(tok_raw) if tok_raw is not None else None
+        samples = int(entry.get("samples") or 0)
+        scale = dur / max(0.05, ref1_dur)
+        return dur, tok_val, True, samples, scale
+
+    valid_keys = [
+        kx for kx, kv in by_slots_numeric.items()
+        if isinstance(kv, dict) and kv.get("ewma_duration_s") is not None
+    ]
+    if valid_keys:
+        lo_keys = [kx for kx in valid_keys if kx < slot_k]
+        hi_keys = [kx for kx in valid_keys if kx > slot_k]
+        if lo_keys and hi_keys:
+            k_lo = max(lo_keys)
+            k_hi = min(hi_keys)
+            frac = float(slot_k - k_lo) / float(k_hi - k_lo)
+            dur_lo = float(by_slots_numeric[k_lo]["ewma_duration_s"])
+            dur_hi = float(by_slots_numeric[k_hi]["ewma_duration_s"])
+            dur = max(0.05, dur_lo + frac * (dur_hi - dur_lo))
+            t_lo = by_slots_numeric[k_lo].get("ewma_tok_s")
+            t_hi = by_slots_numeric[k_hi].get("ewma_tok_s")
+            tok_val = (float(t_lo) + frac * (float(t_hi) - float(t_lo))) if (t_lo is not None and t_hi is not None) else None
+            return dur, tok_val, False, 0, dur / max(0.05, ref1_dur)
+
+        k_ref = max(lo_keys) if lo_keys else min(hi_keys)
+        ref = by_slots_numeric[k_ref]
+        ref_scale = max(0.05, 1.0 + c * max(0, k_ref - 1))
+        cur_scale = 1.0 + c * (slot_k - 1)
+        ratio = cur_scale / ref_scale
+        dur = max(0.05, float(ref["ewma_duration_s"]) * ratio)
+        ref_tok = ref.get("ewma_tok_s")
+        tok_val = (float(ref_tok) / ratio) if ref_tok is not None else None
+        return dur, tok_val, False, 0, dur / max(0.05, ref1_dur)
+
+    scale = 1.0 + c * (slot_k - 1)
+    dur = max(0.05, base_dur * scale)
+    tok_val = (float(base_tok_s) / scale) if base_tok_s is not None else None
+    return dur, tok_val, False, 0, scale
+
+
+def _coerce_by_slots(by_slots: dict[str, dict[str, Any]] | None) -> dict[int, dict[str, Any]]:
+    out: dict[int, dict[str, Any]] = {}
+    if not isinstance(by_slots, dict):
+        return out
+    for raw_k, raw_v in by_slots.items():
+        if not isinstance(raw_v, dict):
+            continue
+        try:
+            k_int = int(raw_k)
+        except (TypeError, ValueError):
+            continue
+        if k_int >= 1:
+            out[k_int] = dict(raw_v)
+    return out
+
+
+def project_role_slot_durations(
+    ewma_duration_s: float | None,
+    ewma_tok_s: float | None,
+    contention_factor: float,
+    max_concurrency: int,
+    *,
+    by_slots: dict[str, dict[str, Any]] | None = None,
+    cap_slots: int = 8,
+) -> list[dict[str, Any]]:
+    """Project per-slot task durations D(k), tok/s, and aggregate tok/s across concurrency 1..k."""
+    base_dur = float(ewma_duration_s) if ewma_duration_s is not None else 120.0
+    by_slots_num = _coerce_by_slots(by_slots)
+    slot_cap = max(1, min(int(max_concurrency), cap_slots))
+    projected: list[dict[str, Any]] = []
+    for k in range(1, slot_cap + 1):
+        normal_s, tok_val, measured, samples, scale = _resolve_slot_point(
+            k,
+            base_dur=base_dur,
+            base_tok_s=ewma_tok_s,
+            contention_factor=contention_factor,
+            by_slots_numeric=by_slots_num,
+        )
+        projected.append(
+            {
+                "slots": k,
+                "scale": round(scale, 3),
+                "normal_s": round(normal_s, 1),
+                "heavy_s": round(max(0.05, normal_s * TASK_WEIGHT_MULTIPLIERS["heavy"]), 1),
+                "light_s": round(max(0.05, normal_s * TASK_WEIGHT_MULTIPLIERS["light"]), 1),
+                "est_tok_s": round(tok_val, 1) if tok_val is not None else None,
+                "aggregate_tok_s": round(tok_val * k, 1) if tok_val is not None else None,
+                "measured": measured,
+                "samples": samples,
+            }
+        )
+    return projected
 
 
 def format_metrics_summary(metrics: dict[str, Any] | None) -> str:
@@ -96,7 +224,7 @@ def aggregate_metrics(results: list[dict[str, Any]]) -> dict[str, int | None]:
 
 
 class RoleSpeedEstimator:
-    """Rolling 1-slot normalized speed & duration estimator per role."""
+    """Rolling per-concurrency speed & duration estimator per role."""
 
     def __init__(
         self,
@@ -108,6 +236,7 @@ class RoleSpeedEstimator:
         self._ewma_dur: dict[str, float | None] = {}
         self._ewma_tok_s: dict[str, float | None] = {}
         self._samples: dict[str, int] = {}
+        self._by_slots: dict[str, dict[int, dict[str, Any]]] = {}
         self._max_conc: dict[str, int] = {}
         self._order: dict[str, int] = {}
 
@@ -122,11 +251,14 @@ class RoleSpeedEstimator:
             self._ewma_dur[r_name] = float(raw_dur) if raw_dur is not None else None
             self._ewma_tok_s[r_name] = float(raw_tok) if raw_tok is not None else None
             self._samples[r_name] = int(r_stat.get("samples") or 0)
+            self._by_slots[r_name] = _coerce_by_slots(r_stat.get("by_slots"))
             self._max_conc[r_name] = int(entry["concurrency"])
             self._order[r_name] = idx
 
     def has_stats(self, role_name: str) -> bool:
-        return self._samples.get(role_name, 0) > 0 and self._ewma_dur.get(role_name) is not None
+        return (self._samples.get(role_name, 0) > 0 and self._ewma_dur.get(role_name) is not None) or bool(
+            self._by_slots.get(role_name)
+        )
 
     def estimate_duration(
         self,
@@ -136,15 +268,32 @@ class RoleSpeedEstimator:
     ) -> float:
         base = self._ewma_dur.get(role_name)
         base_dur = float(base) if base is not None else 120.0
-        c = self._contention.get(role_name, 0.45)
-        scale = 1.0 + c * max(0, int(active_slots_including_this) - 1)
+        normal_dur, _, _, _, _ = _resolve_slot_point(
+            active_slots_including_this,
+            base_dur=base_dur,
+            base_tok_s=self._ewma_tok_s.get(role_name),
+            contention_factor=self._contention.get(role_name, 0.45),
+            by_slots_numeric=self._by_slots.get(role_name, {}),
+        )
         w_mult = TASK_WEIGHT_MULTIPLIERS.get(weight, 1.0)
-        return max(0.05, base_dur * scale * w_mult)
+        return max(0.05, normal_dur * w_mult)
+
+    def estimate_tok_s(self, role_name: str, active_slots_including_this: int) -> float | None:
+        base = self._ewma_dur.get(role_name)
+        base_dur = float(base) if base is not None else 120.0
+        _, tok_val, _, _, _ = _resolve_slot_point(
+            active_slots_including_this,
+            base_dur=base_dur,
+            base_tok_s=self._ewma_tok_s.get(role_name),
+            contention_factor=self._contention.get(role_name, 0.45),
+            by_slots_numeric=self._by_slots.get(role_name, {}),
+        )
+        return tok_val
 
     def speed_sort_key(self, role_name: str) -> tuple[int, float, float, int, int]:
         if self.has_stats(role_name):
-            dur = float(self._ewma_dur[role_name] or 120.0)
-            tok_s = float(self._ewma_tok_s.get(role_name) or 0.0)
+            dur = self.estimate_duration(role_name, 1, "normal")
+            tok_s = float(self.estimate_tok_s(role_name, 1) or self._ewma_tok_s.get(role_name) or 0.0)
             return (0, dur, -tok_s, self._max_conc.get(role_name, 1), self._order.get(role_name, 0))
         conc = self._max_conc.get(role_name, 1)
         return (1, float(conc), 0.0, conc, self._order.get(role_name, 0))
@@ -161,26 +310,68 @@ class RoleSpeedEstimator:
         if duration_s <= 0.0:
             return
         alpha = 0.35
+        k = max(1, int(active_slots))
         c = self._contention.get(role_name, 0.45)
-        scale = 1.0 + c * max(0, int(active_slots) - 1)
+        scale = 1.0 + c * (k - 1)
         w_mult = TASK_WEIGHT_MULTIPLIERS.get(weight, 1.0)
-        norm_dur = max(0.05, float(duration_s) / (scale * w_mult))
-        prev_dur = self._ewma_dur.get(role_name)
-        self._ewma_dur[role_name] = norm_dur if prev_dur is None else (alpha * norm_dur + (1.0 - alpha) * prev_dur)
-        self._samples[role_name] = self._samples.get(role_name, 0) + 1
+        slot_dur = max(0.05, float(duration_s) / w_mult)
 
+        gen_tok = 0
         if isinstance(metrics, dict):
             out_tok = metrics.get("output_tokens") if isinstance(metrics.get("output_tokens"), int) else 0
             think_tok = metrics.get("reasoning_tokens") if isinstance(metrics.get("reasoning_tokens"), int) else 0
             gen_tok = out_tok + think_tok
             if gen_tok <= 0 and isinstance(metrics.get("total_tokens"), int) and metrics["total_tokens"] > 0:
                 gen_tok = metrics["total_tokens"]
+
+        slot_map = self._by_slots.setdefault(role_name, {})
+        prev_slot = slot_map.get(k) or {"samples": 0, "ewma_duration_s": None, "ewma_tok_s": None}
+        prev_sdur = prev_slot.get("ewma_duration_s")
+        new_sdur = slot_dur if prev_sdur is None else (alpha * slot_dur + (1.0 - alpha) * float(prev_sdur))
+        prev_stok = prev_slot.get("ewma_tok_s")
+        if gen_tok > 0:
+            raw_tok_s = float(gen_tok) / float(duration_s)
+            new_stok: float | None = (
+                raw_tok_s if prev_stok is None else (alpha * raw_tok_s + (1.0 - alpha) * float(prev_stok))
+            )
+        else:
+            new_stok = prev_stok
+        slot_map[k] = {
+            "samples": int(prev_slot.get("samples") or 0) + 1,
+            "ewma_duration_s": round(new_sdur, 2),
+            "ewma_tok_s": round(new_stok, 1) if new_stok is not None else None,
+        }
+
+        self._samples[role_name] = self._samples.get(role_name, 0) + 1
+        if k == 1 or 1 not in slot_map:
+            norm_dur = max(0.05, float(duration_s) / (scale * w_mult)) if k > 1 else slot_dur
+            prev_dur = self._ewma_dur.get(role_name)
+            self._ewma_dur[role_name] = norm_dur if prev_dur is None else (alpha * norm_dur + (1.0 - alpha) * prev_dur)
             if gen_tok > 0:
-                norm_tok_s = (float(gen_tok) / float(duration_s)) * scale
+                norm_tok_s = (float(gen_tok) / float(duration_s)) * (scale if k > 1 else 1.0)
                 prev_tok = self._ewma_tok_s.get(role_name)
                 self._ewma_tok_s[role_name] = (
                     norm_tok_s if prev_tok is None else (alpha * norm_tok_s + (1.0 - alpha) * prev_tok)
                 )
+        else:
+            k1 = slot_map[1]
+            self._ewma_dur[role_name] = float(k1["ewma_duration_s"])
+            if k1.get("ewma_tok_s") is not None:
+                self._ewma_tok_s[role_name] = float(k1["ewma_tok_s"])
+
+    def by_slots_summary(self, role_name: str) -> dict[str, dict[str, Any]]:
+        slot_map = self._by_slots.get(role_name, {})
+        out: dict[str, dict[str, Any]] = {}
+        for k in sorted(slot_map):
+            entry = slot_map[k]
+            dur = entry.get("ewma_duration_s")
+            tok = entry.get("ewma_tok_s")
+            out[str(k)] = {
+                "samples": int(entry.get("samples") or 0),
+                "ewma_duration_s": round(float(dur), 2) if dur is not None else None,
+                "ewma_tok_s": round(float(tok), 1) if tok is not None else None,
+            }
+        return out
 
     def summary(self, role_name: str) -> dict[str, Any]:
         dur = self._ewma_dur.get(role_name)
@@ -189,7 +380,134 @@ class RoleSpeedEstimator:
             "samples": self._samples.get(role_name, 0),
             "ewma_duration_s": round(dur, 2) if dur is not None else None,
             "ewma_tok_s": round(tok, 1) if tok is not None else None,
+            "by_slots": self.by_slots_summary(role_name),
         }
+
+
+def _simulate_makespan(
+    slots: list[list[Any]],
+    tasks: list[dict[str, Any]],
+    estimator: RoleSpeedEstimator,
+) -> float:
+    """Greedily assign remaining tasks across simulated active slots and return pool finish time."""
+    sim = [list(s) for s in slots]
+    for task in tasks:
+        t_weight = str(task.get("weight") or "normal")
+        best_idx = 0
+        best_finish = float("inf")
+        for idx, (avail, r_name, ep_k) in enumerate(sim):
+            cand_finish = float(avail) + estimator.estimate_duration(str(r_name), int(ep_k), t_weight)
+            if cand_finish < best_finish:
+                best_finish = cand_finish
+                best_idx = idx
+        sim[best_idx][0] = best_finish
+    return max((float(s[0]) for s in sim), default=0.0)
+
+
+def evaluate_slot_admission(
+    candidate_role: str,
+    *,
+    candidate_k: int,
+    next_task: dict[str, Any],
+    ready_tasks: list[dict[str, Any]],
+    role_entries: dict[str, dict[str, Any]],
+    active_by_role: dict[str, int],
+    active_by_endpoint: dict[str, int],
+    running_tasks: list[dict[str, Any]],
+    estimator: RoleSpeedEstimator,
+    now_mono: float,
+    any_running: bool,
+) -> tuple[bool, dict[str, Any]]:
+    """Full-pool makespan EFT admission gate returning ``(admitted, decision_metadata)``."""
+    ep_name = role_entries[candidate_role]["endpoint"].name
+    weight = str(next_task.get("weight") or "normal")
+    base_decision: dict[str, Any] = {
+        "role": candidate_role,
+        "endpoint": ep_name,
+        "candidate_k": int(candidate_k),
+        "next_task_id": str(next_task.get("id") or ""),
+        "next_task_weight": weight,
+        "ready_count": len(ready_tasks),
+        "faster_roles": [],
+        "t_take_s": None,
+        "t_leave_s": None,
+        "slot_est_s": None,
+        "sibling_slowdown_ratio": 1.0,
+    }
+
+    has_cand_stats = estimator.has_stats(candidate_role)
+    cand_slot_dur = estimator.estimate_duration(candidate_role, candidate_k, weight) if has_cand_stats else None
+    if cand_slot_dur is not None:
+        base_decision["slot_est_s"] = round(cand_slot_dur, 2)
+        base_decision["t_take_s"] = round(cand_slot_dur, 2)
+
+    if not any_running:
+        return True, {**base_decision, "admitted": True, "reason": "deadlock_guard"}
+    if not has_cand_stats or cand_slot_dur is None:
+        return True, {**base_decision, "admitted": True, "reason": "cold_start"}
+
+    cand_normal_dur = estimator.estimate_duration(candidate_role, candidate_k, "normal")
+    faster_roles = [
+        r_name
+        for r_name in role_entries
+        if r_name != candidate_role
+        and estimator.has_stats(r_name)
+        and estimator.estimate_duration(r_name, 1, "normal") < cand_normal_dur
+    ]
+    base_decision["faster_roles"] = list(faster_roles)
+
+    # Option B: Hold candidate endpoint at current concurrency (let running + idle faster slots drain ready_tasks)
+    hold_slots: list[list[Any]] = []
+    admit_slots: list[list[Any]] = []
+    max_slowdown = 1.0
+
+    for rt in running_tasks:
+        rt_role = str(rt["role_name"])
+        rt_ep = role_entries[rt_role]["endpoint"].name if rt_role in role_entries else str(rt.get("endpoint_name") or "")
+        cur_ep_k = max(1, int(active_by_endpoint.get(rt_ep, 1)))
+        elapsed = max(0.0, now_mono - float(rt["started_mono"]))
+        est_dur = float(rt["est_dur"])
+        rem = max(0.05, 0.25 * est_dur, est_dur - elapsed)
+        hold_slots.append([rem, rt_role, cur_ep_k])
+
+        if rt_ep == ep_name:
+            cur_base = estimator.estimate_duration(rt_role, cur_ep_k, "normal")
+            new_base = estimator.estimate_duration(rt_role, candidate_k, "normal")
+            slow_ratio = max(1.0, new_base / max(0.05, cur_base))
+            max_slowdown = max(max_slowdown, slow_ratio)
+            admit_slots.append([rem * slow_ratio, rt_role, int(candidate_k)])
+        else:
+            admit_slots.append([rem, rt_role, cur_ep_k])
+
+    for f_name in faster_roles:
+        f_conc = int(role_entries[f_name]["concurrency"])
+        f_active = active_by_role.get(f_name, 0)
+        f_ep = role_entries[f_name]["endpoint"].name
+        f_ep_k = max(1, active_by_endpoint.get(f_ep, 0) + 1)
+        for _ in range(max(0, f_conc - f_active)):
+            hold_slots.append([0.0, f_name, f_ep_k])
+            admit_slots.append([0.0, f_name, f_ep_k])
+
+    if not hold_slots:
+        return True, {**base_decision, "admitted": True, "reason": "no_faster_slots"}
+
+    # Option A also opens candidate_k for next_task now, draining remaining ready_tasks[1:]
+    admit_slots.append([cand_slot_dur, candidate_role, int(candidate_k)])
+
+    makespan_hold = _simulate_makespan(hold_slots, ready_tasks, estimator)
+    makespan_admit = _simulate_makespan(admit_slots, ready_tasks[1:], estimator)
+
+    admitted = makespan_admit < makespan_hold
+    reason = "admitted_eft" if admitted else "backed_off_eft"
+    return admitted, {
+        **base_decision,
+        "admitted": admitted,
+        "reason": reason,
+        "t_take_s": round(makespan_admit, 2),
+        "t_leave_s": round(makespan_hold, 2),
+        "slot_est_s": round(cand_slot_dur, 2),
+        "sibling_slowdown_ratio": round(max_slowdown, 3),
+    }
 
 
 def should_admit_slot(
@@ -207,46 +525,20 @@ def should_admit_slot(
     any_running: bool,
 ) -> bool:
     """Earliest-Finish-Time (EFT) admission gate for heterogeneous speed-aware stealing."""
-    if not any_running:
-        return True
-    if not estimator.has_stats(candidate_role):
-        return True
-
-    cand_normal_dur = estimator.estimate_duration(candidate_role, candidate_k, "normal")
-    faster_roles = [
-        r_name
-        for r_name in role_entries
-        if r_name != candidate_role
-        and estimator.has_stats(r_name)
-        and estimator.estimate_duration(r_name, 1, "normal") < cand_normal_dur
-    ]
-    if not faster_roles:
-        return True
-
-    t_take = estimator.estimate_duration(candidate_role, candidate_k, str(next_task.get("weight") or "normal"))
-
-    heap: list[tuple[float, str, int]] = []
-    for f_name in faster_roles:
-        f_conc = int(role_entries[f_name]["concurrency"])
-        f_running = [rt for rt in running_tasks if rt["role_name"] == f_name]
-        for rt in f_running:
-            elapsed = max(0.0, now_mono - float(rt["started_mono"]))
-            est_dur = float(rt["est_dur"])
-            rem = max(0.05, 0.25 * est_dur, est_dur - elapsed)
-            heapq.heappush(heap, (rem, f_name, len(f_running)))
-        for _ in range(max(0, f_conc - len(f_running))):
-            heapq.heappush(heap, (0.0, f_name, max(1, len(f_running) + 1)))
-
-    if not heap:
-        return True
-
-    for task in ready_tasks:
-        avail, f_name, slot_k = heapq.heappop(heap)
-        step_dur = estimator.estimate_duration(f_name, slot_k, str(task.get("weight") or "normal"))
-        heapq.heappush(heap, (avail + step_dur, f_name, slot_k))
-
-    t_leave = max(item[0] for item in heap)
-    return t_take < t_leave
+    admitted, _ = evaluate_slot_admission(
+        candidate_role,
+        candidate_k=candidate_k,
+        next_task=next_task,
+        ready_tasks=ready_tasks,
+        role_entries=role_entries,
+        active_by_role=active_by_role,
+        active_by_endpoint=active_by_endpoint,
+        running_tasks=running_tasks,
+        estimator=estimator,
+        now_mono=now_mono,
+        any_running=any_running,
+    )
+    return admitted
 
 
 def _validate_dag(tasks: list[dict[str, Any]]) -> str | None:
@@ -309,6 +601,9 @@ def execute_parallel_wave(
     wake: bool = True,
     timeout_seconds: int | None = None,
     tool_name: str = "run_parallel_workers",
+    project: str | None = None,
+    parent_session_id: str | None = None,
+    root_session_id: str | None = None,
 ) -> tuple[bool, str]:
     requested_roles: list[str] = []
     if role_names:
@@ -443,7 +738,156 @@ def execute_parallel_wave(
         return False, dag_err
 
     wave_started = time.monotonic()
+    wave_started_iso = _utc_now_iso()
     wave_id = f"wave-{os.getpid()}-{secrets.token_hex(3)}"
+    wave_project = derive_project_name(validated[0]["cwd"], explicit_project=project)
+    wave_parent = parent_session_id if parent_session_id is not None else parent_session_id_from_env()
+    wave_root = (
+        root_session_id
+        if root_session_id is not None
+        else (wave_parent if parent_session_id is not None else (root_session_id_from_env() or wave_parent))
+    )
+
+    completed_ids: set[str] = set()
+    failed_ids: set[str] = set()
+    skipped_ids: set[str] = set()
+    active_by_role: dict[str, int] = {e["role"].name: 0 for e in role_entries}
+    active_by_endpoint: dict[str, int] = {}
+    for e in role_entries:
+        active_by_endpoint.setdefault(e["endpoint"].name, 0)
+    role_task_counts: dict[str, int] = {e["role"].name: 0 for e in role_entries}
+    in_flight: dict[concurrent.futures.Future[dict[str, Any]], dict[str, Any]] = {}
+    warnings: list[str] = []
+
+    def _emit_queue(
+        q_status: str,
+        *,
+        entries: list[dict[str, Any]],
+        ready_items: list[dict[str, Any]],
+        waiting_items: list[dict[str, Any]],
+        eft_decisions: list[dict[str, Any]],
+        est: RoleSpeedEstimator | None,
+        total_slot_cap: int,
+        finished_at: str | None = None,
+    ) -> None:
+        ordered_entries = (
+            sorted(entries, key=lambda e: est.speed_sort_key(e["role"].name))
+            if est is not None
+            else entries
+        )
+        role_rows: list[dict[str, Any]] = []
+        for e in ordered_entries:
+            r_obj: RoleConfig = e["role"]
+            ep_obj: EndpointConfig = e["endpoint"]
+            rn = r_obj.name
+            perf = est.summary(rn) if est is not None else {"samples": 0, "ewma_duration_s": None, "ewma_tok_s": None, "by_slots": {}}
+            role_rows.append(
+                {
+                    "role": rn,
+                    "endpoint": ep_obj.name,
+                    "model": r_obj.model_spec,
+                    "mode": r_obj.mode,
+                    "max_concurrency": int(e["concurrency"]),
+                    "active_slots": active_by_role.get(rn, 0),
+                    "endpoint_active_slots": active_by_endpoint.get(ep_obj.name, 0),
+                    "contention_factor": float(ep_obj.contention_factor),
+                    "tasks_completed": role_task_counts.get(rn, 0),
+                    "samples": perf["samples"],
+                    "ewma_duration_s": perf["ewma_duration_s"],
+                    "ewma_tok_s": perf["ewma_tok_s"],
+                    "by_slots": perf.get("by_slots") or {},
+                    "has_stats": est.has_stats(rn) if est is not None else False,
+                    "projected_slot_durations": project_role_slot_durations(
+                        perf["ewma_duration_s"],
+                        perf["ewma_tok_s"],
+                        ep_obj.contention_factor,
+                        int(e["concurrency"]),
+                        by_slots=perf.get("by_slots"),
+                    ),
+                }
+            )
+
+        in_flight_rows = [
+            {
+                "id": m["item"]["id"],
+                "session_id": m["session_id"],
+                "role": m["role_name"],
+                "endpoint": m["endpoint_name"],
+                "weight": m["item"]["weight"],
+                "active_slots": m["active_slots"],
+                "est_dur_s": round(float(m["est_dur"]), 1),
+                "started_at": m["started_at"],
+                "prompt_preview": _task_prompt_preview(m["item"]["prompt"]),
+            }
+            for m in sorted(in_flight.values(), key=lambda x: float(x["started_mono"]))
+        ]
+        ready_rows = [
+            {
+                "id": t["id"],
+                "weight": t["weight"],
+                "depends_on": list(t["depends_on"]),
+                "prompt_preview": _task_prompt_preview(t["prompt"]),
+            }
+            for t in ready_items
+        ]
+        waiting_rows = [
+            {
+                "id": t["id"],
+                "weight": t["weight"],
+                "depends_on": list(t["depends_on"]),
+                "unmet_deps": [d for d in t["depends_on"] if d not in completed_ids],
+                "prompt_preview": _task_prompt_preview(t["prompt"]),
+            }
+            for t in waiting_items
+        ]
+        payload = {
+            "backend": wave_backend,
+            "project": wave_project,
+            "parent_session_id": wave_parent,
+            "root_session_id": wave_root,
+            "total_slots": total_slot_cap,
+            "counts": {
+                "total": len(validated),
+                "in_flight": len(in_flight_rows),
+                "ready": len(ready_rows),
+                "waiting_deps": len(waiting_rows),
+                "completed": len(completed_ids),
+                "failed": len(failed_ids),
+                "skipped": len(skipped_ids),
+            },
+            "roles": role_rows,
+            "in_flight": in_flight_rows,
+            "ready": ready_rows,
+            "waiting_deps": waiting_rows,
+            "eft_decisions": list(eft_decisions),
+            "warnings": list(warnings),
+        }
+        try:
+            store.upsert_wave_queue(
+                wave_id,
+                status=q_status,
+                payload=payload,
+                started_at=wave_started_iso,
+                finished_at=finished_at,
+                project=wave_project,
+                parent_session_id=wave_parent,
+                root_session_id=wave_root,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    initial_ready = [t for t in validated if not t["depends_on"]]
+    initial_ready.sort(key=lambda t: (_WEIGHT_RANK.get(t["weight"], 1), t["idx"]))
+    initial_waiting = [t for t in validated if t["depends_on"]]
+    _emit_queue(
+        "preflight",
+        entries=role_entries,
+        ready_items=initial_ready,
+        waiting_items=initial_waiting,
+        eft_decisions=[],
+        est=None,
+        total_slot_cap=sum(int(e["concurrency"]) for e in role_entries),
+    )
 
     # Parallel pre-flight across all unique (endpoint, model) targets
     unique_targets: dict[tuple[str, str], EndpointConfig] = {}
@@ -471,16 +915,25 @@ def execute_parallel_wave(
             if not ok_pf:
                 target_errs[key] = msg_pf
 
+    for (ep_name, model), err_msg in sorted(target_errs.items()):
+        warnings.append(f"Warning: skipping unavailable target {ep_name}/{model}: {err_msg}")
+
     healthy_entries = [
         e for e in role_entries if target_ok.get((e["endpoint"].name, e["role"].model), False)
     ]
     if not healthy_entries:
+        _emit_queue(
+            "finished",
+            entries=role_entries,
+            ready_items=[],
+            waiting_items=[],
+            eft_decisions=[],
+            est=None,
+            total_slot_cap=0,
+            finished_at=_utc_now_iso(),
+        )
         err_summary = "\n".join(target_errs.values())
         return False, err_summary or "All configured wave endpoints failed pre-flight."
-
-    warnings: list[str] = []
-    for (ep_name, model), err_msg in sorted(target_errs.items()):
-        warnings.append(f"Warning: skipping unavailable target {ep_name}/{model}: {err_msg}")
 
     contention_by_role = {e["role"].name: e["endpoint"].contention_factor for e in healthy_entries}
     perf_stats = store.get_role_perf_stats(
@@ -490,8 +943,8 @@ def execute_parallel_wave(
     estimator = RoleSpeedEstimator(healthy_entries, perf_stats)
 
     role_map = {e["role"].name: e for e in healthy_entries}
-    active_by_role: dict[str, int] = {r_name: 0 for r_name in role_map}
-    active_by_endpoint: dict[str, int] = {}
+    active_by_role = {r_name: 0 for r_name in role_map}
+    active_by_endpoint = {}
     for e in healthy_entries:
         active_by_endpoint.setdefault(e["endpoint"].name, 0)
 
@@ -500,9 +953,6 @@ def execute_parallel_wave(
         total_slots = max(1, min(int(max_concurrency), total_slots))
     per_task_limit = max(2000, cfg.max_output_chars // max(1, len(validated)))
 
-    completed_ids: set[str] = set()
-    failed_ids: set[str] = set()
-    skipped_ids: set[str] = set()
     results_by_idx: dict[int, dict[str, Any]] = {}
     pending = list(validated)
 
@@ -563,8 +1013,8 @@ def execute_parallel_wave(
             "output": sanitize_output(str(res["output"]), max_chars=per_task_limit),
         }
 
-    in_flight: dict[concurrent.futures.Future[dict[str, Any]], dict[str, Any]] = {}
-    role_task_counts: dict[str, int] = {r_name: 0 for r_name in role_map}
+    role_task_counts = {r_name: 0 for r_name in role_map}
+    queue_finished = False
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, total_slots)) as pool:
@@ -606,6 +1056,7 @@ def execute_parallel_wave(
                 ready.sort(key=lambda t: (_WEIGHT_RANK.get(t["weight"], 1), t["idx"]))
 
                 # 3. Dispatch ready tasks to fastest idle eligible slots passing EFT gate
+                cycle_decisions: dict[str, dict[str, Any]] = {}
                 while ready and len(in_flight) < total_slots:
                     idle_roles = [
                         r_name
@@ -626,7 +1077,7 @@ def execute_parallel_wave(
                         r_obj: RoleConfig = entry["role"]
                         ep_obj: EndpointConfig = entry["endpoint"]
                         cand_k = active_by_endpoint[ep_obj.name] + 1
-                        if not should_admit_slot(
+                        admitted, decision = evaluate_slot_admission(
                             r_name,
                             candidate_k=cand_k,
                             next_task=next_task,
@@ -638,7 +1089,9 @@ def execute_parallel_wave(
                             estimator=estimator,
                             now_mono=now_mono,
                             any_running=bool(in_flight),
-                        ):
+                        )
+                        cycle_decisions[r_name] = decision
+                        if not admitted:
                             continue
 
                         task = ready.pop(0)
@@ -663,8 +1116,19 @@ def execute_parallel_wave(
                             task_id=task["id"],
                             phase="starting",
                             wave_id=wave_id,
+                            parent_session_id=wave_parent,
+                            root_session_id=wave_root,
+                            project=derive_project_name(task["cwd"], explicit_project=project),
                             active_slots=slot_count,
                         )
+                        for sibling_meta in in_flight.values():
+                            if sibling_meta["endpoint_name"] == ep_obj.name:
+                                sibling_meta["peak_slots"] = max(int(sibling_meta["peak_slots"]), slot_count)
+                                sibling_meta["est_dur"] = estimator.estimate_duration(
+                                    sibling_meta["role_name"],
+                                    slot_count,
+                                    sibling_meta["item"]["weight"],
+                                )
                         est_dur = estimator.estimate_duration(r_name, slot_count, task["weight"])
                         fut = pool.submit(
                             _run_dispatched,
@@ -681,7 +1145,9 @@ def execute_parallel_wave(
                             "role_name": r_name,
                             "endpoint_name": ep_obj.name,
                             "active_slots": slot_count,
+                            "peak_slots": slot_count,
                             "started_mono": time.monotonic(),
+                            "started_at": _utc_now_iso(),
                             "est_dur": est_dur,
                             "session_id": sid,
                         }
@@ -696,6 +1162,22 @@ def execute_parallel_wave(
                         break
                     # Defensive guard if an unreachable dependency somehow slipped through
                     break
+
+                ready_set = {t["id"] for t in ready}
+                waiting_items = [t for t in pending if t["id"] not in ready_set]
+                ordered_decisions = [
+                    cycle_decisions[rn]
+                    for rn in sorted(cycle_decisions.keys(), key=estimator.speed_sort_key)
+                ]
+                _emit_queue(
+                    "running",
+                    entries=healthy_entries,
+                    ready_items=ready,
+                    waiting_items=waiting_items,
+                    eft_decisions=ordered_decisions,
+                    est=estimator,
+                    total_slot_cap=total_slots,
+                )
 
                 wait_timeout = 5.0 if (ready and in_flight) else None
                 done_futs, _ = concurrent.futures.wait(
@@ -714,21 +1196,47 @@ def execute_parallel_wave(
                     res = fut.result()
                     results_by_idx[res["idx"]] = res
                     task_id = res["id"]
+                    peak_slots = max(int(meta["active_slots"]), int(meta.get("peak_slots") or 1))
+                    if peak_slots > int(meta["active_slots"]):
+                        store.update_active_slots(meta["session_id"], peak_slots)
                     if res["ok"]:
                         completed_ids.add(task_id)
                         estimator.record(
                             r_name,
-                            active_slots=int(meta["active_slots"]),
+                            active_slots=peak_slots,
                             duration_s=float(res.get("duration_s") or 0.0),
                             metrics=res.get("metrics"),
                             weight=str(meta["item"].get("weight") or "normal"),
                         )
                     else:
                         failed_ids.add(task_id)
+
+        _emit_queue(
+            "finished",
+            entries=healthy_entries,
+            ready_items=[],
+            waiting_items=[],
+            eft_decisions=[],
+            est=estimator,
+            total_slot_cap=total_slots,
+            finished_at=_utc_now_iso(),
+        )
+        queue_finished = True
     finally:
         # Cancel any still-running tasks if interrupted or aborted unexpectedly
         for meta in list(in_flight.values()):
             store.cancel(meta["session_id"], cascade=False)
+        if not queue_finished:
+            _emit_queue(
+                "finished",
+                entries=healthy_entries,
+                ready_items=[],
+                waiting_items=[],
+                eft_decisions=[],
+                est=estimator,
+                total_slot_cap=total_slots,
+                finished_at=_utc_now_iso(),
+            )
 
     results = [results_by_idx[i] for i in range(len(validated)) if i in results_by_idx]
     wave_duration = round(time.monotonic() - wave_started, 2)
@@ -809,6 +1317,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backend", choices=BACKENDS, default=None, help="Execution backend override.")
     parser.add_argument("--timeout", type=int, default=None, help="Per-task execution timeout in seconds.")
     parser.add_argument("--no-wake", action="store_true", help="Skip endpoint wake pre-flight.")
+    parser.add_argument("--parent-session-id", default=None, help="Optional parent caller/orchestrator session ID.")
+    parser.add_argument("--project", default=None, help="Optional project tag for dashboard filtering.")
     parser.add_argument(
         "--roles",
         action="append",
@@ -885,6 +1395,12 @@ def main(argv: list[str] | None = None) -> int:
             wake=not args.no_wake,
             timeout_seconds=args.timeout,
             tool_name="cli_wave",
+            project=args.project.strip() if isinstance(args.project, str) and args.project.strip() else None,
+            parent_session_id=(
+                args.parent_session_id.strip()
+                if isinstance(args.parent_session_id, str) and args.parent_session_id.strip()
+                else None
+            ),
         )
     except KeyboardInterrupt:
         print("Parallel wave interrupted by user (SIGINT).", file=sys.stderr)

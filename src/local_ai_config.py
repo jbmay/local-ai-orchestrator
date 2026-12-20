@@ -6,6 +6,7 @@ import json
 import os
 import re
 import socket
+import tempfile
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -647,9 +648,69 @@ def orchestrator_depth() -> int:
         return 0
 
 
-def parent_session_id_from_env() -> str | None:
-    raw = os.environ.get("LOCAL_AI_PARENT_SESSION_ID", "").strip()
+def project_from_env() -> str | None:
+    raw = os.environ.get("LOCAL_AI_PROJECT", "").strip()
     return raw or None
+
+
+def derive_project_name(cwd: str | Path | None, explicit_project: str | None = None) -> str:
+    """Resolve a human-readable project name from explicit arg, env, or git/cwd root."""
+    if isinstance(explicit_project, str) and explicit_project.strip():
+        return explicit_project.strip()
+    env_proj = project_from_env()
+    if env_proj:
+        return env_proj
+
+    raw = str(cwd).strip() if cwd is not None else ""
+    if raw in ("", "."):
+        try:
+            local_path = Path.cwd().resolve()
+        except OSError:
+            local_path = Path(".").absolute()
+        raw = str(local_path)
+    else:
+        local_path = Path(raw).expanduser()
+
+    try:
+        if local_path.exists():
+            resolved = local_path.resolve()
+            stop_roots: set[Path] = {Path("/")}
+            for root_fn in (Path.home, lambda: Path(tempfile.gettempdir()), lambda: Path("/tmp")):
+                try:
+                    stop_roots.add(root_fn().resolve())
+                except OSError:
+                    pass
+            for candidate in (resolved, *resolved.parents):
+                if candidate in stop_roots:
+                    break
+                if (candidate / ".git").exists():
+                    return candidate.name or str(candidate)
+            return resolved.name or str(resolved)
+    except OSError:
+        pass
+
+    cleaned = raw.rstrip("/\\")
+    if cleaned:
+        tail = cleaned.replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if tail:
+            return tail
+    return "default"
+
+
+def _first_env_var(*names: str) -> str | None:
+    for var in names:
+        raw = os.environ.get(var, "").strip()
+        if raw:
+            return raw
+    return None
+
+
+def parent_session_id_from_env() -> str | None:
+    return _first_env_var("LOCAL_AI_PARENT_SESSION_ID", "AGY_CONVERSATION_ID", "ANTIGRAVITY_CONVERSATION_ID")
+
+
+def root_session_id_from_env() -> str | None:
+    return _first_env_var("LOCAL_AI_ROOT_SESSION_ID", "AGY_CONVERSATION_ID", "ANTIGRAVITY_CONVERSATION_ID")
 
 
 def allowed_roles_from_env() -> set[str] | None:
@@ -805,6 +866,51 @@ def resolve_orchestration_plan(
             "concurrency_overrides": {
                 item["role"].name: item["effective_concurrency"] for item in parsed_workers
             },
+        },
+        None,
+    )
+
+
+def resolve_plan_execute_plan(
+    cfg: OrchestratorConfig,
+    planner_role_name: str,
+    executor_role_name: str,
+    *,
+    allow_model_thrash: bool = False,
+) -> tuple[dict[str, Any] | None, str | None]:
+    planner_name = planner_role_name.strip()
+    executor_name = executor_role_name.strip()
+    if not planner_name:
+        return None, "Planner role must be specified via --orchestrator."
+    if not executor_name:
+        return None, "Executor role must be specified via --executor in plan-execute mode."
+
+    p_role, p_ep, p_err = cfg.get_role(planner_name)
+    if p_err or p_role is None or p_ep is None:
+        return None, p_err or f"Unknown planner role '{planner_name}'."
+
+    e_role, e_ep, e_err = cfg.get_role(executor_name)
+    if e_err or e_role is None or e_ep is None:
+        return None, e_err or f"Unknown executor role '{executor_name}'."
+
+    same_endpoint = p_role.endpoint == e_role.endpoint
+    same_model = same_endpoint and p_role.model == e_role.model
+    if same_endpoint and p_ep.mutually_exclusive_models and not same_model and not allow_model_thrash:
+        return (
+            None,
+            f"Executor role '{e_role.name}' targets mutually_exclusive endpoint '{p_ep.name}' with model "
+            f"'{e_role.model}', which conflicts with planner model '{p_role.model}'. "
+            "Choose an executor on another endpoint or the same model, or pass --allow-model-thrash.",
+        )
+
+    return (
+        {
+            "mode": "plan-execute",
+            "planner_role": p_role,
+            "planner_endpoint": p_ep,
+            "executor_role": e_role,
+            "executor_endpoint": e_ep,
+            "same_model": same_model,
         },
         None,
     )

@@ -122,6 +122,17 @@
             '';
           };
 
+          local-ai-benchmark = pkgs.writeShellApplication {
+            name = "local-ai-benchmark";
+            runtimeInputs = commonInputs;
+            text = ''
+              export LOCAL_AI_PI_SCOUT_SKILL="''${LOCAL_AI_PI_SCOUT_SKILL:-${piScoutSkill}}"
+              ${sdkEnvSetup}
+              export PYTHONPATH="${srcDir}''${PYTHONPATH:+:$PYTHONPATH}"
+              exec python3 ${srcDir}/local_ai_benchmark.py "$@"
+            '';
+          };
+
           local-ai-sdk-install = pkgs.writeShellApplication {
             name = "local-ai-sdk-install";
             runtimeInputs = [
@@ -161,6 +172,7 @@
               local-ai-wave
               local-ai-orchestrate
               local-ai-dashboard
+              local-ai-benchmark
               local-ai-sdk-install
               agy-delegate
             ];
@@ -174,6 +186,7 @@
             local-ai-wave
             local-ai-orchestrate
             local-ai-dashboard
+            local-ai-benchmark
             local-ai-sdk-install
             agy-delegate
             default

@@ -324,6 +324,24 @@ class EftAdmissionAndWorkStealingTests(unittest.TestCase):
             active_by_ep["multi-slot-host"] = 2
 
             # Slow slot 3 (513.0s > 150 + 2*150 = 450s) -> backs off, reserving 2 tail tasks for fast-coder!
+            adm3, dec3 = wave_mod.evaluate_slot_admission(
+                "pool-coder",
+                candidate_k=3,
+                next_task=ready[0],
+                ready_tasks=ready,
+                role_entries=role_entries,
+                active_by_role=active_by_role,
+                active_by_endpoint=active_by_ep,
+                running_tasks=running,
+                estimator=estimator,
+                now_mono=now,
+                any_running=True,
+            )
+            self.assertFalse(adm3)
+            self.assertEqual(dec3["reason"], "backed_off_eft")
+            self.assertAlmostEqual(float(dec3["t_take_s"]), 513.0, places=1)
+            self.assertAlmostEqual(float(dec3["t_leave_s"]), 450.0, places=1)
+            self.assertEqual(dec3["faster_roles"], ["fast-coder"])
             self.assertFalse(
                 wave_mod.should_admit_slot(
                     "pool-coder",
@@ -342,21 +360,281 @@ class EftAdmissionAndWorkStealingTests(unittest.TestCase):
 
             # Cold-start estimator allows both endpoints immediately so both gather samples
             cold_est = wave_mod.RoleSpeedEstimator(role_entries_list, {})
-            self.assertTrue(
-                wave_mod.should_admit_slot(
-                    "pool-coder",
-                    candidate_k=1,
-                    next_task=ready[0],
-                    ready_tasks=ready,
-                    role_entries=role_entries,
-                    active_by_role=active_by_role,
-                    active_by_endpoint=active_by_ep,
-                    running_tasks=running,
-                    estimator=cold_est,
-                    now_mono=now,
-                    any_running=True,
-                )
+            adm_cold, dec_cold = wave_mod.evaluate_slot_admission(
+                "pool-coder",
+                candidate_k=1,
+                next_task=ready[0],
+                ready_tasks=ready,
+                role_entries=role_entries,
+                active_by_role=active_by_role,
+                active_by_endpoint=active_by_ep,
+                running_tasks=running,
+                estimator=cold_est,
+                now_mono=now,
+                any_running=True,
             )
+            self.assertTrue(adm_cold)
+            self.assertEqual(dec_cold["reason"], "cold_start")
+
+    def test_empirical_per_slot_allocation_scenarios(self) -> None:
+        """Verify 3-task & 4-task routing decisions from observed per-k curves."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "emp.db"
+            cfg = _make_pool_cfg(db_path)
+            fast_r, fast_ep, _ = cfg.get_role("fast-coder")
+            pool_r, pool_ep, _ = cfg.get_role("pool-coder")
+            assert fast_r and fast_ep and pool_r and pool_ep
+
+            # Seed SQLite with empirical k=1 (200 tok/s) on fast-coder and
+            # k=1 (140 tok/s -> 28.57s) + k=2 (100 tok/s -> 40.0s) on pool-coder.
+            store = sessions_mod.SessionStore(db_path)
+            try:
+                sf, _ = store.register(
+                    tool="benchmark_roles",
+                    role=fast_r,
+                    endpoint=fast_ep,
+                    backend="opencode",
+                    cwd=tmp,
+                    prompt="f1",
+                    effort="medium",
+                    active_slots=1,
+                )
+                store.finish(sf, ok=True, exit_code=0, duration_s=20.0, output="ok", metrics={"output_tokens": 4000})
+
+                sp1, _ = store.register(
+                    tool="benchmark_roles",
+                    role=pool_r,
+                    endpoint=pool_ep,
+                    backend="opencode",
+                    cwd=tmp,
+                    prompt="p1",
+                    effort="medium",
+                    active_slots=1,
+                )
+                store.finish(sp1, ok=True, exit_code=0, duration_s=28.57, output="ok", metrics={"output_tokens": 4000})
+
+                sp2, _ = store.register(
+                    tool="benchmark_roles",
+                    role=pool_r,
+                    endpoint=pool_ep,
+                    backend="opencode",
+                    cwd=tmp,
+                    prompt="p2",
+                    effort="medium",
+                    active_slots=2,
+                )
+                store.finish(sp2, ok=True, exit_code=0, duration_s=40.0, output="ok", metrics={"output_tokens": 4000})
+
+                perf = store.get_role_perf_stats(
+                    ["fast-coder", "pool-coder"],
+                    contention_by_role={"fast-coder": 0.0, "pool-coder": 0.99},  # mismatch should NOT distort empirical buckets
+                )
+            finally:
+                store.close()
+
+            self.assertAlmostEqual(perf["pool-coder"]["by_slots"]["1"]["ewma_duration_s"], 28.57, places=1)
+            self.assertAlmostEqual(perf["pool-coder"]["by_slots"]["2"]["ewma_duration_s"], 40.0, places=1)
+            self.assertAlmostEqual(perf["pool-coder"]["by_slots"]["2"]["ewma_tok_s"], 100.0, places=1)
+            self.assertAlmostEqual(perf["pool-coder"]["ewma_tok_s"], 140.0, places=1)
+
+            entries = [
+                {"role": fast_r, "endpoint": fast_ep, "concurrency": 1},
+                {"role": pool_r, "endpoint": pool_ep, "concurrency": 2},
+            ]
+            role_map = {e["role"].name: e for e in entries}
+            est = wave_mod.RoleSpeedEstimator(entries, perf)
+            now = 5000.0
+
+            # Scenario A (3 tasks, P(1)=28.57s, P(2)=40.0s, F(1)=20.0s):
+            # 1) P slot 1 admits (makespan 40s vs holding F-only 60s)
+            ready_2 = [{"id": "t2", "weight": "normal"}, {"id": "t3", "weight": "normal"}]
+            running_f = [{"role_name": "fast-coder", "endpoint_name": "fast-gpu", "started_mono": now, "est_dur": 20.0}]
+            adm_p1, dec_p1 = wave_mod.evaluate_slot_admission(
+                "pool-coder",
+                candidate_k=1,
+                next_task=ready_2[0],
+                ready_tasks=ready_2,
+                role_entries=role_map,
+                active_by_role={"fast-coder": 1, "pool-coder": 0},
+                active_by_endpoint={"fast-gpu": 1, "multi-slot-host": 0},
+                running_tasks=running_f,
+                estimator=est,
+                now_mono=now,
+                any_running=True,
+            )
+            self.assertTrue(adm_p1, msg=dec_p1)
+            self.assertEqual(dec_p1["t_take_s"], 40.0)
+            self.assertEqual(dec_p1["t_leave_s"], 60.0)
+
+            # 2) Last task (t3): P slot 2 (40.0s + slowing sibling to 40.0s) ties F taking t3 at 40.0s -> backs off!
+            running_fp = [
+                *running_f,
+                {"role_name": "pool-coder", "endpoint_name": "multi-slot-host", "started_mono": now, "est_dur": 28.57},
+            ]
+            adm_p2_3t, dec_p2_3t = wave_mod.evaluate_slot_admission(
+                "pool-coder",
+                candidate_k=2,
+                next_task={"id": "t3", "weight": "normal"},
+                ready_tasks=[{"id": "t3", "weight": "normal"}],
+                role_entries=role_map,
+                active_by_role={"fast-coder": 1, "pool-coder": 1},
+                active_by_endpoint={"fast-gpu": 1, "multi-slot-host": 1},
+                running_tasks=running_fp,
+                estimator=est,
+                now_mono=now,
+                any_running=True,
+            )
+            self.assertFalse(adm_p2_3t, msg=dec_p2_3t)
+            self.assertEqual(dec_p2_3t["reason"], "backed_off_eft")
+            self.assertAlmostEqual(float(dec_p2_3t["sibling_slowdown_ratio"]), 1.4, places=2)
+
+            # Scenario B (4 tasks with same curve): P slot 2 IS admitted (40.0s vs 57.14s)
+            ready_2_more = [{"id": "t3", "weight": "normal"}, {"id": "t4", "weight": "normal"}]
+            adm_p2_4t, dec_p2_4t = wave_mod.evaluate_slot_admission(
+                "pool-coder",
+                candidate_k=2,
+                next_task=ready_2_more[0],
+                ready_tasks=ready_2_more,
+                role_entries=role_map,
+                active_by_role={"fast-coder": 1, "pool-coder": 1},
+                active_by_endpoint={"fast-gpu": 1, "multi-slot-host": 1},
+                running_tasks=running_fp,
+                estimator=est,
+                now_mono=now,
+                any_running=True,
+            )
+            self.assertTrue(adm_p2_4t, msg=dec_p2_4t)
+            self.assertAlmostEqual(float(dec_p2_4t["t_take_s"]), 40.0, places=1)
+            self.assertAlmostEqual(float(dec_p2_4t["t_leave_s"]), 57.14, places=1)
+
+            # Scenario C (3 tasks when P(2)=38.0s / ~105 tok/s): P slot 2 IS admitted up front (38s < 40s)
+            est_fast2 = wave_mod.RoleSpeedEstimator(
+                entries,
+                {
+                    "fast-coder": perf["fast-coder"],
+                    "pool-coder": {
+                        "samples": 2,
+                        "ewma_duration_s": 28.57,
+                        "ewma_tok_s": 140.0,
+                        "by_slots": {
+                            "1": {"samples": 1, "ewma_duration_s": 28.57, "ewma_tok_s": 140.0},
+                            "2": {"samples": 1, "ewma_duration_s": 38.0, "ewma_tok_s": 105.3},
+                        },
+                    },
+                },
+            )
+            adm_c, dec_c = wave_mod.evaluate_slot_admission(
+                "pool-coder",
+                candidate_k=2,
+                next_task={"id": "t3", "weight": "normal"},
+                ready_tasks=[{"id": "t3", "weight": "normal"}],
+                role_entries=role_map,
+                active_by_role={"fast-coder": 1, "pool-coder": 1},
+                active_by_endpoint={"fast-gpu": 1, "multi-slot-host": 1},
+                running_tasks=running_fp,
+                estimator=est_fast2,
+                now_mono=now,
+                any_running=True,
+            )
+            self.assertTrue(adm_c, msg=dec_c)
+            self.assertEqual(dec_c["t_take_s"], 38.0)
+
+            # Scenario D (3 tasks when P(1)=67s / ~60 tok/s): P slot 1 backs off, queuing all 3 on fast-coder (60s < 67s)
+            est_slow1 = wave_mod.RoleSpeedEstimator(
+                entries,
+                {
+                    "fast-coder": perf["fast-coder"],
+                    "pool-coder": {
+                        "samples": 1,
+                        "ewma_duration_s": 67.0,
+                        "ewma_tok_s": 60.0,
+                        "by_slots": {"1": {"samples": 1, "ewma_duration_s": 67.0, "ewma_tok_s": 60.0}},
+                    },
+                },
+            )
+            adm_d, dec_d = wave_mod.evaluate_slot_admission(
+                "pool-coder",
+                candidate_k=1,
+                next_task=ready_2[0],
+                ready_tasks=ready_2,
+                role_entries=role_map,
+                active_by_role={"fast-coder": 1, "pool-coder": 0},
+                active_by_endpoint={"fast-gpu": 1, "multi-slot-host": 0},
+                running_tasks=running_f,
+                estimator=est_slow1,
+                now_mono=now,
+                any_running=True,
+            )
+            self.assertFalse(adm_d, msg=dec_d)
+            self.assertEqual(dec_d["t_leave_s"], 60.0)
+            self.assertEqual(dec_d["t_take_s"], 67.0)
+
+    def test_solo_host_negative_scaling_knee_caps_concurrency(self) -> None:
+        """Solo multi-slot host admits k=2 (200 agg tok/s) and backs off k=3 (150 agg tok/s)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_pool_cfg(Path(tmp) / "knee.db")
+            pool_r, pool_ep, _ = cfg.get_role("pool-coder")
+            assert pool_r and pool_ep
+            entries = [{"role": pool_r, "endpoint": pool_ep, "concurrency": 4}]
+            role_map = {"pool-coder": entries[0]}
+            est = wave_mod.RoleSpeedEstimator(
+                entries,
+                {
+                    "pool-coder": {
+                        "samples": 3,
+                        "ewma_duration_s": 40.0,
+                        "ewma_tok_s": 100.0,
+                        "by_slots": {
+                            "1": {"samples": 1, "ewma_duration_s": 40.0, "ewma_tok_s": 100.0},
+                            "2": {"samples": 1, "ewma_duration_s": 40.0, "ewma_tok_s": 100.0},
+                            "3": {"samples": 1, "ewma_duration_s": 80.0, "ewma_tok_s": 50.0},
+                        },
+                    }
+                },
+            )
+            now = 2000.0
+            ready = [{"id": f"t{i}", "weight": "normal"} for i in range(2, 11)]
+
+            # k=2 improves makespan from 400s to 200s -> admitted
+            adm2, dec2 = wave_mod.evaluate_slot_admission(
+                "pool-coder",
+                candidate_k=2,
+                next_task=ready[0],
+                ready_tasks=ready,
+                role_entries=role_map,
+                active_by_role={"pool-coder": 1},
+                active_by_endpoint={"multi-slot-host": 1},
+                running_tasks=[{"role_name": "pool-coder", "endpoint_name": "multi-slot-host", "started_mono": now, "est_dur": 40.0}],
+                estimator=est,
+                now_mono=now,
+                any_running=True,
+            )
+            self.assertTrue(adm2, msg=dec2)
+            self.assertEqual(dec2["t_take_s"], 200.0)
+            self.assertEqual(dec2["t_leave_s"], 400.0)
+
+            # k=3 causes 2x sibling slowdown (40s -> 80s), lengthening makespan (320s > 200s) -> backs off!
+            adm3, dec3 = wave_mod.evaluate_slot_admission(
+                "pool-coder",
+                candidate_k=3,
+                next_task=ready[1],
+                ready_tasks=ready[1:],
+                role_entries=role_map,
+                active_by_role={"pool-coder": 2},
+                active_by_endpoint={"multi-slot-host": 2},
+                running_tasks=[
+                    {"role_name": "pool-coder", "endpoint_name": "multi-slot-host", "started_mono": now, "est_dur": 40.0},
+                    {"role_name": "pool-coder", "endpoint_name": "multi-slot-host", "started_mono": now, "est_dur": 40.0},
+                ],
+                estimator=est,
+                now_mono=now,
+                any_running=True,
+            )
+            self.assertFalse(adm3, msg=dec3)
+            self.assertEqual(dec3["reason"], "backed_off_eft")
+            self.assertEqual(dec3["sibling_slowdown_ratio"], 2.0)
+            self.assertEqual(dec3["t_leave_s"], 200.0)
+            self.assertEqual(dec3["t_take_s"], 320.0)
 
     def test_heterogeneous_work_stealing_overlap_and_lpt_ordering(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -636,6 +914,101 @@ class DagAndResilienceTests(unittest.TestCase):
                         cached.close()
 
             self.assertEqual(rc, 0)
+
+    def test_wave_queue_live_snapshot_and_eft_backoff_recorded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "wq.db"
+            cfg = _make_pool_cfg(db_path)
+            fast_r, fast_ep, _ = cfg.get_role("fast-coder")
+            pool_r, pool_ep, _ = cfg.get_role("pool-coder")
+            assert fast_r and fast_ep and pool_r and pool_ep
+
+            store = sessions_mod.SessionStore(db_path)
+            # Seed speeds matching EFT tail-reservation so pool-coder backs off on slot 2
+            for _ in range(3):
+                s_f, _ = store.register(
+                    tool="run_worker",
+                    role=fast_r,
+                    endpoint=fast_ep,
+                    backend="opencode",
+                    cwd=tmp,
+                    prompt="seed-f",
+                    effort="medium",
+                    active_slots=1,
+                )
+                store.finish(s_f, ok=True, exit_code=0, duration_s=10.0, output="ok", metrics={"output_tokens": 1800})
+                s_p, _ = store.register(
+                    tool="run_worker",
+                    role=pool_r,
+                    endpoint=pool_ep,
+                    backend="opencode",
+                    cwd=tmp,
+                    prompt="seed-p",
+                    effort="medium",
+                    active_slots=1,
+                )
+                store.finish(s_p, ok=True, exit_code=0, duration_s=28.0, output="ok", metrics={"output_tokens": 1400})
+
+            observed_running: list[dict[str, object]] = []
+            orig_run = wave_mod.run_worker_backend
+
+            def _snap_run(**kwargs: object) -> dict[str, object]:
+                time.sleep(0.08)
+                with events_guard:
+                    snap = store.list_wave_queues()
+                    if snap and not observed_running:
+                        observed_running.append(snap[0])
+                return {
+                    "ok": True,
+                    "exit_code": 0,
+                    "duration_s": 0.08,
+                    "metrics": {"turns": 1, "tool_calls": 0, "output_tokens": 50, "total_tokens": 80},
+                    "output": "ok",
+                }
+
+            events_guard = threading.Lock()
+            wave_mod.run_worker_backend = _snap_run  # type: ignore[assignment]
+            try:
+                tasks = [
+                    {"id": "t1", "prompt": "step one", "cwd": tmp, "weight": "heavy"},
+                    {"id": "t2", "prompt": "step two", "cwd": tmp, "weight": "normal"},
+                    {"id": "t3", "prompt": "step three", "cwd": tmp, "weight": "normal"},
+                    {"id": "t4", "prompt": "blocked step", "cwd": tmp, "depends_on": ["t1"]},
+                ]
+                ok, report = wave_mod.execute_parallel_wave(
+                    cfg,
+                    store,
+                    role_names=["fast-coder", "pool-coder"],
+                    role_concurrency={"pool-coder": 3},
+                    tasks=tasks,
+                    wake=False,
+                )
+            finally:
+                wave_mod.run_worker_backend = orig_run
+                final_queues = store.list_wave_queues()
+                store.close()
+
+            self.assertTrue(ok, msg=report)
+            self.assertTrue(observed_running, "Expected live running wave queue snapshot")
+            live_q = observed_running[0]
+            self.assertEqual(live_q["status"], "running")
+            self.assertGreaterEqual(len(live_q["in_flight"]), 1)
+            self.assertTrue(
+                any(t["id"] == "t4" for t in live_q["waiting_deps"]),
+                msg=f"Expected blocked t4 in waiting_deps: {live_q}",
+            )
+            decisions = live_q.get("eft_decisions") or []
+            self.assertTrue(
+                any(d.get("role") == "pool-coder" and d.get("reason") == "backed_off_eft" for d in decisions),
+                msg=f"Expected EFT backoff decision recorded: {decisions}",
+            )
+
+            self.assertEqual(len(final_queues), 1)
+            fin_q = final_queues[0]
+            self.assertEqual(fin_q["status"], "finished")
+            self.assertEqual(fin_q["counts"]["completed"], 4)
+            self.assertEqual(fin_q["counts"]["ready"], 0)
+            self.assertEqual(fin_q["counts"]["waiting_deps"], 0)
 
 
 if __name__ == "__main__":

@@ -382,18 +382,29 @@ def _empty_metrics() -> dict[str, int | None]:
     return {
         "turns": None,
         "tool_calls": None,
+        "tool_errors": 0,
+        "tool_denied": 0,
         "input_tokens": None,
         "output_tokens": None,
         "reasoning_tokens": None,
         "cached_tokens": None,
         "total_tokens": None,
+        "context_tokens": None,
+        "peak_context_tokens": None,
+        "compactions": 0,
     }
 
 
-def _add_opt_int(current: int | None, delta: Any) -> int | None:
+def _opt_int(delta: Any) -> int | None:
     if isinstance(delta, bool) or not isinstance(delta, (int, float)):
+        return None
+    return int(delta)
+
+
+def _add_opt_int(current: int | None, delta: Any) -> int | None:
+    val = _opt_int(delta)
+    if val is None:
         return current
-    val = int(delta)
     return val if current is None else current + val
 
 
@@ -409,6 +420,194 @@ def _finalize_token_metrics(metrics: dict[str, int | None]) -> dict[str, int | N
     return metrics
 
 
+_DENIED_STATUSES = frozenset({"denied", "rejected", "blocked", "forbidden", "unauthorized"})
+_ERROR_STATUSES = frozenset({"error", "failed", "failure", "timeout", "timed_out"})
+_DENIED_OUTPUT_RE = re.compile(
+    r"(?:"
+    r"permission\s+denied|"
+    r"access\s+denied|"
+    r"operation\s+not\s+permitted|"
+    r"\bnot\s+permitted\b|"
+    r"\bnot\s+allowed\b|"
+    r"\bdenied:|"
+    r"user\s+(?:rejected|denied)|"
+    r"tool(?:\s+call)?\s+(?:rejected|denied)|"
+    r"blocked\s+by\s+[^\n]*?\b(?:policy|permission|guard|allowlist|sandbox)\b|"
+    r"not\s+in\s+the\s+read-only\s+scout\s+allowlist|"
+    r"requires\s+(?:user\s+)?(?:approval|permission)|"
+    r"refusing\s+to\s+(?:write|edit)\s+outside|"
+    r"\b(?:eacces|eperm)\b|"
+    r"read[- ]only\s+(?:mode|filesystem|file\s+system)|"
+    r"\bforbidden\b"
+    r")",
+    re.IGNORECASE,
+)
+_DENIED_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"denied\s*:|"
+    r"permission\s+denied\b|"
+    r"access\s+denied\b|"
+    r"operation\s+not\s+permitted\b|"
+    r"forbidden\b|"
+    r"(?:the\s+)?user\s+(?:rejected|denied)\b|"
+    r"tool(?:\s+call)?\s+(?:rejected|denied)\b|"
+    r"blocked\s+by\s+[^\n]*?\b(?:policy|permission|guard|allowlist|sandbox)\b|"
+    r"refusing\s+to\s+(?:write|edit)\s+outside\b|"
+    r"(?:error\s*[:\-]|bash|sh|zsh|sudo|rm|cp|mv|cat|mkdir|chmod|chown|touch)\s*[:\-]\s*[^\n]*?"
+    r"(?:permission\s+denied|access\s+denied|operation\s+not\s+permitted|not\s+in\s+the\s+read-only\s+scout\s+allowlist|\beacces\b|\beperm\b)"
+    r")",
+    re.IGNORECASE,
+)
+_EXIT_CODE_RE = re.compile(r"^\s*exit_code=(-?\d+)\b")
+
+
+def _classify_tool_outcome(is_error: bool, status: Any, output: str) -> tuple[bool, bool]:
+    """Return ``(final_is_error, is_denied)`` from status flags and sanitized tool output."""
+    status_l = str(status or "").strip().lower()
+    if status_l in _DENIED_STATUSES:
+        return True, True
+    err = bool(is_error) or (status_l in _ERROR_STATUSES)
+    text = str(output or "")
+    if err and _DENIED_OUTPUT_RE.search(text[:2000]):
+        return True, True
+    stripped = text.lstrip()
+    first_line = stripped.splitlines()[0][:240] if stripped else ""
+    if first_line and _DENIED_PREFIX_RE.match(first_line):
+        return True, True
+    exit_m = _EXIT_CODE_RE.match(text)
+    if exit_m and int(exit_m.group(1)) != 0 and _DENIED_OUTPUT_RE.search(text[:2000]):
+        return True, True
+    return err, False
+
+
+def _compute_step_context_tokens(
+    input_tok: int | None,
+    cached_tok: int | None,
+    output_tok: int | None,
+    reasoning_tok: int | None,
+    total_tok: int | None,
+) -> int | None:
+    """Estimate current turn context size in tokens without double-counting cached prompt tokens."""
+    cache = cached_tok if (cached_tok is not None and cached_tok > 0) else 0
+    out = output_tok if (output_tok is not None and output_tok > 0) else 0
+    reas = reasoning_tok if (reasoning_tok is not None and reasoning_tok > 0) else 0
+    if input_tok is None and cache == 0:
+        return total_tok if (total_tok is not None and total_tok > 0) else None
+    base_in = input_tok or 0
+    if cache > 0 and total_tok is not None and total_tok > 0:
+        if abs((base_in + out + reas) - total_tok) <= abs((base_in + cache + out + reas) - total_tok):
+            prompt_ctx = base_in
+        else:
+            prompt_ctx = base_in + cache
+    else:
+        prompt_ctx = base_in + cache
+    ctx = prompt_ctx + out
+    return ctx if ctx > 0 else None
+
+
+def _update_context_and_check_compaction(
+    metrics: dict[str, int | None],
+    step_ctx: int | None,
+    last_ctx: int | None,
+    explicit_pending: bool,
+) -> tuple[int | None, bool, dict[str, Any] | None]:
+    """Update current/peak context tokens and detect heuristic context drops from compaction."""
+    if step_ctx is None:
+        return last_ctx, explicit_pending, None
+    metrics["context_tokens"] = step_ctx
+    prev_peak = metrics.get("peak_context_tokens")
+    metrics["peak_context_tokens"] = step_ctx if prev_peak is None else max(prev_peak, step_ctx)
+
+    heuristic_event: dict[str, Any] | None = None
+    if explicit_pending:
+        explicit_pending = False
+    elif last_ctx is not None and last_ctx >= 8000 and step_ctx < int(last_ctx * 0.65) and (last_ctx - step_ctx) >= 4000:
+        metrics["compactions"] = int(metrics.get("compactions") or 0) + 1
+        heuristic_event = {
+            "reason": "context_drop",
+            "before_tokens": last_ctx,
+            "after_tokens": step_ctx,
+        }
+    return step_ctx, explicit_pending, heuristic_event
+
+
+def _extract_explicit_compaction(
+    ev_type: str,
+    event: dict[str, Any],
+    part: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Return normalized compaction payload for explicit OpenCode or Pi compaction events."""
+    part_dict = part if isinstance(part, dict) else {}
+    is_compaction = ev_type in ("compaction", "session.compacted", "context_compaction", "auto_compaction_end")
+    if not is_compaction and part_dict:
+        is_compaction = part_dict.get("type") == "compaction" or part_dict.get("compaction") is True
+    if not is_compaction or bool(event.get("aborted")):
+        return None
+
+    before = _opt_int(
+        event.get("tokensBefore")
+        or event.get("before_tokens")
+        or event.get("previous_tokens")
+        or part_dict.get("tokensBefore")
+        or part_dict.get("before_tokens")
+    )
+    after = _opt_int(
+        event.get("tokensAfter")
+        or event.get("after_tokens")
+        or event.get("new_tokens")
+        or part_dict.get("tokensAfter")
+        or part_dict.get("after_tokens")
+    )
+    reason = str(event.get("reason") or event.get("trigger") or part_dict.get("reason") or ev_type or "compaction")
+    raw_summary = event.get("summary") or part_dict.get("summary")
+    summary = sanitize_output(str(raw_summary), 400) if isinstance(raw_summary, str) and raw_summary.strip() else None
+    payload: dict[str, Any] = {"reason": reason}
+    if before is not None:
+        payload["before_tokens"] = before
+    if after is not None:
+        payload["after_tokens"] = after
+    if summary is not None:
+        payload["summary"] = summary
+    return payload
+
+
+def _extract_session_id_from_event(event: dict[str, Any]) -> str | None:
+    for key in ("sessionID", "session_id"):
+        val = event.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    part = event.get("part")
+    if isinstance(part, dict):
+        for key in ("sessionID", "session_id"):
+            val = part.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    props = event.get("properties")
+    if isinstance(props, dict):
+        for key in ("sessionID", "session_id"):
+            val = props.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def extract_opencode_session_id(raw_stdout: str) -> str | None:
+    """Extract the first OpenCode session ID seen in ``opencode run --format json`` stdout."""
+    for raw_line in raw_stdout.splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict):
+            sid = _extract_session_id_from_event(event)
+            if sid:
+                return sid
+    return None
+
+
 def _parse_opencode_jsonl(raw_stdout: str) -> tuple[str, dict[str, int | None]]:
     """Parse ``opencode run --format json`` JSONL output into text + session metrics."""
     metrics = _empty_metrics()
@@ -416,6 +615,8 @@ def _parse_opencode_jsonl(raw_stdout: str) -> tuple[str, dict[str, int | None]]:
     parsed_events = 0
     turns = 0
     tool_calls = 0
+    last_ctx: int | None = None
+    explicit_compaction_pending = False
 
     for raw_line in raw_stdout.splitlines():
         line = raw_line.strip()
@@ -431,31 +632,50 @@ def _parse_opencode_jsonl(raw_stdout: str) -> tuple[str, dict[str, int | None]]:
         ev_type = str(event.get("type") or "")
         part = event.get("part") if isinstance(event.get("part"), dict) else {}
 
+        comp = _extract_explicit_compaction(ev_type, event, part)
+        if comp is not None:
+            metrics["compactions"] = int(metrics.get("compactions") or 0) + 1
+            explicit_compaction_pending = True
+            if comp.get("after_tokens") is not None:
+                after_tok = int(comp["after_tokens"])
+                metrics["context_tokens"] = after_tok
+                last_ctx = after_tok
+
         if ev_type == "text":
             chunk = part.get("text") if isinstance(part.get("text"), str) else event.get("text")
             if isinstance(chunk, str) and chunk:
                 text_parts.append(chunk)
         elif ev_type == "tool_use":
             tool_calls += 1
+            state = part.get("state") if isinstance(part.get("state"), dict) else {}
+            out_val = state.get("error") if state.get("error") else state.get("output")
+            is_err, is_denied = _classify_tool_outcome(
+                bool(state.get("error")),
+                state.get("status"),
+                str(out_val or ""),
+            )
+            if is_err:
+                metrics["tool_errors"] = int(metrics.get("tool_errors") or 0) + 1
+            if is_denied:
+                metrics["tool_denied"] = int(metrics.get("tool_denied") or 0) + 1
         elif ev_type == "step_finish":
             turns += 1
             tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else event.get("tokens")
             if isinstance(tokens, dict):
-                metrics["input_tokens"] = _add_opt_int(
-                    metrics["input_tokens"], tokens.get("input", tokens.get("inputTokens"))
-                )
-                metrics["output_tokens"] = _add_opt_int(
-                    metrics["output_tokens"], tokens.get("output", tokens.get("outputTokens"))
-                )
-                metrics["reasoning_tokens"] = _add_opt_int(
-                    metrics["reasoning_tokens"], tokens.get("reasoning", tokens.get("reasoningTokens"))
-                )
+                s_in = _opt_int(tokens.get("input", tokens.get("inputTokens")))
+                s_out = _opt_int(tokens.get("output", tokens.get("outputTokens")))
+                s_reas = _opt_int(tokens.get("reasoning", tokens.get("reasoningTokens")))
                 cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
-                metrics["cached_tokens"] = _add_opt_int(
-                    metrics["cached_tokens"], cache.get("read", tokens.get("cacheRead"))
-                )
-                metrics["total_tokens"] = _add_opt_int(
-                    metrics["total_tokens"], tokens.get("total", tokens.get("totalTokens"))
+                s_cache = _opt_int(cache.get("read", tokens.get("cacheRead")))
+                s_tot = _opt_int(tokens.get("total", tokens.get("totalTokens")))
+                metrics["input_tokens"] = _add_opt_int(metrics["input_tokens"], s_in)
+                metrics["output_tokens"] = _add_opt_int(metrics["output_tokens"], s_out)
+                metrics["reasoning_tokens"] = _add_opt_int(metrics["reasoning_tokens"], s_reas)
+                metrics["cached_tokens"] = _add_opt_int(metrics["cached_tokens"], s_cache)
+                metrics["total_tokens"] = _add_opt_int(metrics["total_tokens"], s_tot)
+                step_ctx = _compute_step_context_tokens(s_in, s_cache, s_out, s_reas, s_tot)
+                last_ctx, explicit_compaction_pending, _ = _update_context_and_check_compaction(
+                    metrics, step_ctx, last_ctx, explicit_compaction_pending
                 )
 
     if parsed_events == 0:
@@ -476,6 +696,8 @@ def _parse_pi_jsonl(raw_stdout: str) -> tuple[str, dict[str, int | None]]:
     parsed_events = 0
     turns = 0
     tool_calls = 0
+    last_ctx: int | None = None
+    explicit_compaction_pending = False
 
     for raw_line in raw_stdout.splitlines():
         line = raw_line.strip()
@@ -490,7 +712,33 @@ def _parse_pi_jsonl(raw_stdout: str) -> tuple[str, dict[str, int | None]]:
         parsed_events += 1
         ev_type = str(event.get("type") or "")
 
-        if ev_type == "message_end":
+        comp = _extract_explicit_compaction(ev_type, event)
+        if comp is not None:
+            metrics["compactions"] = int(metrics.get("compactions") or 0) + 1
+            explicit_compaction_pending = True
+            if comp.get("after_tokens") is not None:
+                after_tok = int(comp["after_tokens"])
+                metrics["context_tokens"] = after_tok
+                last_ctx = after_tok
+
+        if ev_type == "tool_execution_end":
+            res = event.get("result")
+            if isinstance(res, (dict, list)):
+                out_str = json.dumps(res)
+            elif res is not None:
+                out_str = str(res)
+            else:
+                out_str = ""
+            is_err, is_denied = _classify_tool_outcome(
+                bool(event.get("isError", False)),
+                event.get("status"),
+                out_str,
+            )
+            if is_err:
+                metrics["tool_errors"] = int(metrics.get("tool_errors") or 0) + 1
+            if is_denied:
+                metrics["tool_denied"] = int(metrics.get("tool_denied") or 0) + 1
+        elif ev_type == "message_end":
             msg = event.get("message") if isinstance(event.get("message"), dict) else {}
             if msg.get("role") == "assistant":
                 turns += 1
@@ -513,17 +761,18 @@ def _parse_pi_jsonl(raw_stdout: str) -> tuple[str, dict[str, int | None]]:
 
                 usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else event.get("usage")
                 if isinstance(usage, dict):
-                    metrics["input_tokens"] = _add_opt_int(
-                        metrics["input_tokens"], usage.get("input", usage.get("inputTokens"))
-                    )
-                    metrics["output_tokens"] = _add_opt_int(
-                        metrics["output_tokens"], usage.get("output", usage.get("outputTokens"))
-                    )
-                    metrics["cached_tokens"] = _add_opt_int(
-                        metrics["cached_tokens"], usage.get("cacheRead", usage.get("cachedTokens"))
-                    )
-                    metrics["total_tokens"] = _add_opt_int(
-                        metrics["total_tokens"], usage.get("totalTokens", usage.get("total"))
+                    s_in = _opt_int(usage.get("input", usage.get("inputTokens")))
+                    s_out = _opt_int(usage.get("output", usage.get("outputTokens")))
+                    s_reas = _opt_int(usage.get("reasoning", usage.get("reasoningTokens")))
+                    s_cache = _opt_int(usage.get("cacheRead", usage.get("cachedTokens")))
+                    s_tot = _opt_int(usage.get("totalTokens", usage.get("total")))
+                    metrics["input_tokens"] = _add_opt_int(metrics["input_tokens"], s_in)
+                    metrics["output_tokens"] = _add_opt_int(metrics["output_tokens"], s_out)
+                    metrics["cached_tokens"] = _add_opt_int(metrics["cached_tokens"], s_cache)
+                    metrics["total_tokens"] = _add_opt_int(metrics["total_tokens"], s_tot)
+                    step_ctx = _compute_step_context_tokens(s_in, s_cache, s_out, s_reas, s_tot)
+                    last_ctx, explicit_compaction_pending, _ = _update_context_and_check_compaction(
+                        metrics, step_ctx, last_ctx, explicit_compaction_pending
                     )
         elif ev_type == "tool_execution_start":
             # Only count here if assistant content didn't already carry toolCall blocks.
@@ -543,23 +792,43 @@ def _parse_pi_jsonl(raw_stdout: str) -> tuple[str, dict[str, int | None]]:
 class _OpencodeStreamObserver:
     """Incremental line observer for ``opencode run --format json`` stdout."""
 
-    def __init__(self, on_event: Callable[[str, dict[str, Any]], None]) -> None:
+    def __init__(
+        self,
+        on_event: Callable[[str, dict[str, Any]], None] | None,
+        *,
+        on_step_progress: Callable[[int, str], None] | None = None,
+    ) -> None:
         self._on_event = on_event
+        self._on_step_progress = on_step_progress
         self._metrics = _empty_metrics()
         self._turns = 0
         self._tool_calls = 0
+        self._last_ctx: int | None = None
+        self._explicit_compaction_pending = False
+
+    def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
+        if self._on_event is not None:
+            self._on_event(event_type, payload)
+
+    def _emit_metrics(self) -> None:
+        snapshot = dict(self._metrics)
+        if self._turns > 0:
+            snapshot["turns"] = self._turns
+        snapshot["tool_calls"] = self._tool_calls
+        _finalize_token_metrics(snapshot)
+        self._emit("metrics", snapshot)
 
     def __call__(self, raw_line: str) -> None:
         line = raw_line.strip()
         if not line:
             return
         if not line.startswith("{"):
-            self._on_event("text", {"text": sanitize_output(line, 4000)})
+            self._emit("text", {"text": sanitize_output(line, 4000)})
             return
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
-            self._on_event("text", {"text": sanitize_output(line, 4000)})
+            self._emit("text", {"text": sanitize_output(line, 4000)})
             return
         if not isinstance(event, dict):
             return
@@ -567,74 +836,124 @@ class _OpencodeStreamObserver:
         ev_type = str(event.get("type") or "")
         part = event.get("part") if isinstance(event.get("part"), dict) else {}
 
+        if ev_type in ("step_start", "tool_use") and self._turns > 0 and self._on_step_progress is not None:
+            self._on_step_progress(self._turns, "next_step")
+
+        comp = _extract_explicit_compaction(ev_type, event, part)
+        if comp is not None:
+            self._metrics["compactions"] = int(self._metrics.get("compactions") or 0) + 1
+            self._explicit_compaction_pending = True
+            if comp.get("before_tokens") is None and self._last_ctx is not None:
+                comp["before_tokens"] = self._last_ctx
+            if comp.get("after_tokens") is not None:
+                after_tok = int(comp["after_tokens"])
+                self._metrics["context_tokens"] = after_tok
+                self._last_ctx = after_tok
+            self._emit("compaction", comp)
+            self._emit_metrics()
+
         if ev_type == "text":
             chunk = part.get("text") if isinstance(part.get("text"), str) else event.get("text")
             if isinstance(chunk, str) and chunk:
-                self._on_event("text", {"text": chunk})
+                self._emit("text", {"text": chunk})
         elif ev_type in ("reasoning", "thinking"):
             chunk = part.get("text") if isinstance(part.get("text"), str) else (event.get("text") or event.get("thinking"))
             if isinstance(chunk, str) and chunk:
-                self._on_event("thinking", {"text": chunk})
+                self._emit("thinking", {"text": chunk})
         elif ev_type == "tool_use":
             self._tool_calls += 1
             state = part.get("state") if isinstance(part.get("state"), dict) else {}
             tool_name = str(part.get("tool") or part.get("name") or event.get("tool") or "tool")
             call_id = part.get("callID") or part.get("id") or event.get("callID")
             tool_input = state.get("input") if "input" in state else part.get("input")
-            self._on_event(
+            self._emit(
                 "tool_call",
                 {"tool": tool_name, "call_id": call_id, "input": tool_input},
             )
             out_val = state.get("error") if state.get("error") else state.get("output")
-            if out_val is not None:
-                self._on_event(
+            is_err, is_denied = _classify_tool_outcome(
+                bool(state.get("error")),
+                state.get("status"),
+                str(out_val or ""),
+            )
+            if is_err:
+                self._metrics["tool_errors"] = int(self._metrics.get("tool_errors") or 0) + 1
+            if is_denied:
+                self._metrics["tool_denied"] = int(self._metrics.get("tool_denied") or 0) + 1
+            if out_val is not None or is_err or is_denied:
+                self._emit(
                     "tool_result",
                     {
                         "tool": tool_name,
                         "call_id": call_id,
                         "status": state.get("status"),
-                        "is_error": bool(state.get("error")),
-                        "output": sanitize_output(str(out_val), 4000),
+                        "is_error": is_err,
+                        "is_denied": is_denied,
+                        "output": sanitize_output(str(out_val or ""), 4000),
                     },
                 )
+            if is_err or is_denied:
+                self._emit_metrics()
         elif ev_type == "step_finish":
             self._turns += 1
             tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else event.get("tokens")
+            heuristic_comp: dict[str, Any] | None = None
             if isinstance(tokens, dict):
-                self._metrics["input_tokens"] = _add_opt_int(
-                    self._metrics["input_tokens"], tokens.get("input", tokens.get("inputTokens"))
-                )
-                self._metrics["output_tokens"] = _add_opt_int(
-                    self._metrics["output_tokens"], tokens.get("output", tokens.get("outputTokens"))
-                )
-                self._metrics["reasoning_tokens"] = _add_opt_int(
-                    self._metrics["reasoning_tokens"], tokens.get("reasoning", tokens.get("reasoningTokens"))
-                )
+                s_in = _opt_int(tokens.get("input", tokens.get("inputTokens")))
+                s_out = _opt_int(tokens.get("output", tokens.get("outputTokens")))
+                s_reas = _opt_int(tokens.get("reasoning", tokens.get("reasoningTokens")))
                 cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
-                self._metrics["cached_tokens"] = _add_opt_int(
-                    self._metrics["cached_tokens"], cache.get("read", tokens.get("cacheRead"))
+                s_cache = _opt_int(cache.get("read", tokens.get("cacheRead")))
+                s_tot = _opt_int(tokens.get("total", tokens.get("totalTokens")))
+                self._metrics["input_tokens"] = _add_opt_int(self._metrics["input_tokens"], s_in)
+                self._metrics["output_tokens"] = _add_opt_int(self._metrics["output_tokens"], s_out)
+                self._metrics["reasoning_tokens"] = _add_opt_int(self._metrics["reasoning_tokens"], s_reas)
+                self._metrics["cached_tokens"] = _add_opt_int(self._metrics["cached_tokens"], s_cache)
+                self._metrics["total_tokens"] = _add_opt_int(self._metrics["total_tokens"], s_tot)
+                step_ctx = _compute_step_context_tokens(s_in, s_cache, s_out, s_reas, s_tot)
+                self._last_ctx, self._explicit_compaction_pending, heuristic_comp = (
+                    _update_context_and_check_compaction(
+                        self._metrics, step_ctx, self._last_ctx, self._explicit_compaction_pending
+                    )
                 )
-                self._metrics["total_tokens"] = _add_opt_int(
-                    self._metrics["total_tokens"], tokens.get("total", tokens.get("totalTokens"))
-                )
-            snapshot = dict(self._metrics)
-            snapshot["turns"] = self._turns
-            snapshot["tool_calls"] = self._tool_calls
-            _finalize_token_metrics(snapshot)
-            self._on_event("metrics", snapshot)
+            if heuristic_comp is not None:
+                self._emit("compaction", heuristic_comp)
+            self._emit_metrics()
+            if self._on_step_progress is not None:
+                self._on_step_progress(self._turns, "step_finish")
 
 
 class _PiStreamObserver:
     """Incremental line observer for ``pi --mode json`` stdout."""
 
-    def __init__(self, on_event: Callable[[str, dict[str, Any]], None]) -> None:
+    def __init__(
+        self,
+        on_event: Callable[[str, dict[str, Any]], None] | None,
+        *,
+        on_step_progress: Callable[[int, str], None] | None = None,
+    ) -> None:
         self._on_event = on_event
+        self._on_step_progress = on_step_progress
         self._metrics = _empty_metrics()
         self._turns = 0
         self._tool_calls = 0
         self._emitted_delta_for_turn = False
         self._tool_names_by_id: dict[str, str] = {}
         self._seen_exec_start_ids: set[str] = set()
+        self._last_ctx: int | None = None
+        self._explicit_compaction_pending = False
+
+    def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
+        if self._on_event is not None:
+            self._on_event(event_type, payload)
+
+    def _emit_metrics(self) -> None:
+        snapshot = dict(self._metrics)
+        if self._turns > 0:
+            snapshot["turns"] = self._turns
+        snapshot["tool_calls"] = self._tool_calls
+        _finalize_token_metrics(snapshot)
+        self._emit("metrics", snapshot)
 
     def __call__(self, raw_line: str) -> None:
         line = raw_line.strip()
@@ -648,14 +967,34 @@ class _PiStreamObserver:
             return
 
         ev_type = str(event.get("type") or "")
+        if self._turns > 0 and self._on_step_progress is not None:
+            msg_hdr = event.get("message") if isinstance(event.get("message"), dict) else {}
+            if ev_type in ("turn_start", "tool_execution_start") or (
+                ev_type == "message_start" and msg_hdr.get("role") == "assistant"
+            ):
+                self._on_step_progress(self._turns, "next_step")
+
+        comp = _extract_explicit_compaction(ev_type, event)
+        if comp is not None:
+            self._metrics["compactions"] = int(self._metrics.get("compactions") or 0) + 1
+            self._explicit_compaction_pending = True
+            if comp.get("before_tokens") is None and self._last_ctx is not None:
+                comp["before_tokens"] = self._last_ctx
+            if comp.get("after_tokens") is not None:
+                after_tok = int(comp["after_tokens"])
+                self._metrics["context_tokens"] = after_tok
+                self._last_ctx = after_tok
+            self._emit("compaction", comp)
+            self._emit_metrics()
+
         if ev_type == "message_update":
             ame = event.get("assistantMessageEvent") if isinstance(event.get("assistantMessageEvent"), dict) else {}
             sub_type = str(ame.get("type") or "")
             if sub_type == "text_delta" and isinstance(ame.get("delta"), str) and ame["delta"]:
                 self._emitted_delta_for_turn = True
-                self._on_event("text", {"text": ame["delta"]})
+                self._emit("text", {"text": ame["delta"]})
             elif sub_type == "thinking_delta" and isinstance(ame.get("delta"), str) and ame["delta"]:
-                self._on_event("thinking", {"text": ame["delta"]})
+                self._emit("thinking", {"text": ame["delta"]})
             elif sub_type == "toolcall_end":
                 tc = ame.get("toolCall") if isinstance(ame.get("toolCall"), dict) else {}
                 cid = str(tc.get("id") or "")
@@ -663,7 +1002,7 @@ class _PiStreamObserver:
                 if cid:
                     self._tool_names_by_id[cid] = tname
                 if not cid or cid not in self._seen_exec_start_ids:
-                    self._on_event(
+                    self._emit(
                         "tool_call",
                         {"tool": tname, "call_id": cid or None, "input": tc.get("arguments")},
                     )
@@ -673,7 +1012,7 @@ class _PiStreamObserver:
             if cid:
                 self._tool_names_by_id[cid] = tname
                 self._seen_exec_start_ids.add(cid)
-            self._on_event(
+            self._emit(
                 "tool_call",
                 {"tool": tname, "call_id": cid or None, "input": event.get("args")},
             )
@@ -687,15 +1026,28 @@ class _PiStreamObserver:
                 out_str = str(res)
             else:
                 out_str = ""
-            self._on_event(
+            is_err, is_denied = _classify_tool_outcome(
+                bool(event.get("isError", False)),
+                event.get("status"),
+                out_str,
+            )
+            if is_err:
+                self._metrics["tool_errors"] = int(self._metrics.get("tool_errors") or 0) + 1
+            if is_denied:
+                self._metrics["tool_denied"] = int(self._metrics.get("tool_denied") or 0) + 1
+            self._emit(
                 "tool_result",
                 {
                     "tool": tname,
                     "call_id": cid or None,
-                    "is_error": bool(event.get("isError", False)),
+                    "status": event.get("status"),
+                    "is_error": is_err,
+                    "is_denied": is_denied,
                     "output": sanitize_output(out_str, 4000),
                 },
             )
+            if is_err or is_denied:
+                self._emit_metrics()
         elif ev_type == "message_end":
             msg = event.get("message") if isinstance(event.get("message"), dict) else {}
             if msg.get("role") == "assistant":
@@ -717,28 +1069,32 @@ class _PiStreamObserver:
                     msg_text = "".join(parts).strip()
 
                 if msg_text and not self._emitted_delta_for_turn:
-                    self._on_event("text", {"text": msg_text})
+                    self._emit("text", {"text": msg_text})
                 self._emitted_delta_for_turn = False
 
                 usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else event.get("usage")
+                heuristic_comp: dict[str, Any] | None = None
                 if isinstance(usage, dict):
-                    self._metrics["input_tokens"] = _add_opt_int(
-                        self._metrics["input_tokens"], usage.get("input", usage.get("inputTokens"))
+                    s_in = _opt_int(usage.get("input", usage.get("inputTokens")))
+                    s_out = _opt_int(usage.get("output", usage.get("outputTokens")))
+                    s_reas = _opt_int(usage.get("reasoning", usage.get("reasoningTokens")))
+                    s_cache = _opt_int(usage.get("cacheRead", usage.get("cachedTokens")))
+                    s_tot = _opt_int(usage.get("totalTokens", usage.get("total")))
+                    self._metrics["input_tokens"] = _add_opt_int(self._metrics["input_tokens"], s_in)
+                    self._metrics["output_tokens"] = _add_opt_int(self._metrics["output_tokens"], s_out)
+                    self._metrics["cached_tokens"] = _add_opt_int(self._metrics["cached_tokens"], s_cache)
+                    self._metrics["total_tokens"] = _add_opt_int(self._metrics["total_tokens"], s_tot)
+                    step_ctx = _compute_step_context_tokens(s_in, s_cache, s_out, s_reas, s_tot)
+                    self._last_ctx, self._explicit_compaction_pending, heuristic_comp = (
+                        _update_context_and_check_compaction(
+                            self._metrics, step_ctx, self._last_ctx, self._explicit_compaction_pending
+                        )
                     )
-                    self._metrics["output_tokens"] = _add_opt_int(
-                        self._metrics["output_tokens"], usage.get("output", usage.get("outputTokens"))
-                    )
-                    self._metrics["cached_tokens"] = _add_opt_int(
-                        self._metrics["cached_tokens"], usage.get("cacheRead", usage.get("cachedTokens"))
-                    )
-                    self._metrics["total_tokens"] = _add_opt_int(
-                        self._metrics["total_tokens"], usage.get("totalTokens", usage.get("total"))
-                    )
-                snapshot = dict(self._metrics)
-                snapshot["turns"] = self._turns
-                snapshot["tool_calls"] = self._tool_calls
-                _finalize_token_metrics(snapshot)
-                self._on_event("metrics", snapshot)
+                if heuristic_comp is not None:
+                    self._emit("compaction", heuristic_comp)
+                self._emit_metrics()
+                if self._on_step_progress is not None:
+                    self._on_step_progress(self._turns, "step_finish")
 
 
 def build_opencode_provider_overlay(
@@ -782,6 +1138,23 @@ def build_opencode_provider_overlay(
     }
 
 
+def build_opencode_multi_provider_overlay(
+    role_endpoint_efforts: list[tuple[RoleConfig, EndpointConfig, str | None]],
+    provider_timeout_seconds: int = 3600,
+) -> dict[str, Any]:
+    """Merge provider/model overlays for multiple roles (e.g., planner + executor)."""
+    merged: dict[str, Any] = {}
+    for role, endpoint, effort in role_endpoint_efforts:
+        overlay = build_opencode_provider_overlay(
+            role,
+            endpoint,
+            effort=effort,
+            provider_timeout_seconds=provider_timeout_seconds,
+        )
+        merged = _deep_merge_dicts(merged, overlay)
+    return merged
+
+
 def _deep_merge_dicts(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
     merged = dict(base)
     for key, val in overlay.items():
@@ -817,6 +1190,29 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
             pass
 
 
+_OPENCODE_STANDALONE_SUPPORTED: bool | None = None
+
+
+def _opencode_supports_standalone() -> bool:
+    """Return True if installed ``opencode run`` supports ``--standalone`` (required for OPENCODE_CONFIG_CONTENT overrides)."""
+    global _OPENCODE_STANDALONE_SUPPORTED
+    if _OPENCODE_STANDALONE_SUPPORTED is not None:
+        return _OPENCODE_STANDALONE_SUPPORTED
+    try:
+        proc = subprocess.run(
+            ["opencode", "run", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        supported = "--standalone" in ((proc.stdout or "") + (proc.stderr or ""))
+    except Exception:  # noqa: BLE001
+        supported = False
+    _OPENCODE_STANDALONE_SUPPORTED = supported
+    return supported
+
+
 def _run_managed_subprocess(
     *,
     runner_name: str,
@@ -831,6 +1227,9 @@ def _run_managed_subprocess(
     on_process_start: Callable[[int | None, Callable[[], None]], None] | None = None,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
     line_observer: Callable[[str], None] | None = None,
+    line_observer_factory: Callable[[Callable[[int, str], None]], Callable[[str], None]] | None = None,
+    max_steps: int | None = None,
+    step_limit_grace_seconds: float = 3.0,
 ) -> dict[str, Any]:
     if cancel_event is not None and cancel_event.is_set():
         return {
@@ -848,6 +1247,51 @@ def _run_managed_subprocess(
     t_err: threading.Thread | None = None
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
+
+    step_lock = threading.Lock()
+    step_state: dict[str, Any] = {"hit": False, "timer": None}
+
+    def _cancel_grace_timer() -> None:
+        timer = step_state["timer"]
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+            step_state["timer"] = None
+
+    def _trigger_step_limit() -> None:
+        with step_lock:
+            if step_state["hit"]:
+                return
+            step_state["hit"] = True
+            _cancel_grace_timer()
+        if proc is not None and proc.poll() is None:
+            _kill_process_group(proc)
+
+    def _on_step_progress(turns: int, kind: str) -> None:
+        if max_steps is None or max_steps <= 0:
+            return
+        if turns > max_steps or (turns >= max_steps and kind == "next_step"):
+            _trigger_step_limit()
+            return
+        if turns >= max_steps and kind == "step_finish":
+            with step_lock:
+                if step_state["hit"] or step_state["timer"] is not None:
+                    return
+                timer = threading.Timer(
+                    max(0.05, float(step_limit_grace_seconds)),
+                    _trigger_step_limit,
+                )
+                timer.daemon = True
+                step_state["timer"] = timer
+                timer.start()
+
+    active_observer = (
+        line_observer_factory(_on_step_progress)
+        if line_observer_factory is not None
+        else line_observer
+    )
 
     def _drain_stream(
         stream: Any,
@@ -894,7 +1338,7 @@ def _run_managed_subprocess(
 
         t_out = threading.Thread(
             target=_drain_stream,
-            args=(proc.stdout, stdout_lines, line_observer),
+            args=(proc.stdout, stdout_lines, active_observer),
             daemon=True,
         )
         t_err = threading.Thread(
@@ -909,6 +1353,9 @@ def _run_managed_subprocess(
             proc.wait(timeout=timeout_seconds)
         else:
             proc.wait()
+        with step_lock:
+            _cancel_grace_timer()
+            hit_step_limit = bool(step_state["hit"])
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
 
@@ -925,6 +1372,22 @@ def _run_managed_subprocess(
                 "duration_s": duration,
                 "metrics": metrics,
                 "output": sanitize_output(parsed_text or "Cancelled by coordinator.", max_output_chars),
+            }
+
+        if hit_step_limit:
+            notice = f"Stopped after reaching max_steps limit ({max_steps}) running role '{role_name}' on {runner_name}."
+            combined_out = (
+                f"{notice}\n\n{sanitize_output(parsed_text, max_output_chars)}"
+                if parsed_text
+                else notice
+            )
+            return {
+                "ok": False,
+                "exit_code": 125,
+                "step_limit_reached": True,
+                "duration_s": duration,
+                "metrics": metrics,
+                "output": sanitize_output(combined_out, max_output_chars),
             }
 
         stdout = sanitize_output(parsed_text, max_output_chars)
@@ -945,6 +1408,8 @@ def _run_managed_subprocess(
             ),
         }
     except subprocess.TimeoutExpired:
+        with step_lock:
+            _cancel_grace_timer()
         duration = round(time.monotonic() - started, 2)
         if proc is not None:
             _kill_process_group(proc)
@@ -972,6 +1437,8 @@ def _run_managed_subprocess(
             "output": sanitize_output(combined_out, max_output_chars),
         }
     except Exception as exc:  # noqa: BLE001
+        with step_lock:
+            _cancel_grace_timer()
         duration = round(time.monotonic() - started, 2)
         if proc is not None and proc.poll() is None:
             _kill_process_group(proc)
@@ -982,6 +1449,9 @@ def _run_managed_subprocess(
             "metrics": _empty_metrics(),
             "output": f"Failed to execute {runner_name}: {exc}",
         }
+    finally:
+        with step_lock:
+            _cancel_grace_timer()
 
 
 def run_opencode(
@@ -1000,6 +1470,7 @@ def run_opencode(
     opencode_extra_config: dict[str, Any] | None = None,
     raw_prompt: bool = False,
     is_orchestrator: bool = False,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     if effort not in EFFORT_LEVELS:
         return {
@@ -1036,14 +1507,22 @@ def run_opencode(
         provider_timeout_seconds=provider_timeout_seconds,
     )
     merged_cfg = _deep_merge_dicts(existing_cfg, overlay)
+    if role.max_steps is not None and int(role.max_steps) > 0:
+        merged_cfg = _deep_merge_dicts(
+            merged_cfg,
+            {"agent": {role.opencode_agent: {"steps": int(role.max_steps)}}},
+        )
     if opencode_extra_config:
         merged_cfg = _deep_merge_dicts(merged_cfg, opencode_extra_config)
     env["OPENCODE_CONFIG_CONTENT"] = json.dumps(merged_cfg, separators=(",", ":"))
 
     final_prompt = prompt.strip() if raw_prompt else format_worker_prompt(prompt, is_scout=role.is_scout)
-    cmd = [
-        "opencode",
-        "run",
+    cmd = ["opencode", "run"]
+    if _opencode_supports_standalone():
+        cmd.append("--standalone")
+    if session_id:
+        cmd.extend(["--session", session_id])
+    cmd.extend([
         "--agent",
         role.opencode_agent,
         "-m",
@@ -1052,9 +1531,30 @@ def run_opencode(
         "json",
         "--",
         final_prompt,
-    ]
+    ])
 
-    return _run_managed_subprocess(
+    captured_sid: dict[str, str | None] = {"value": session_id or None}
+
+    def _make_observer(on_step_progress: Callable[[int, str], None]) -> Callable[[str], None]:
+        inner_observer = _OpencodeStreamObserver(on_event, on_step_progress=on_step_progress)
+
+        def _observer(raw_line: str) -> None:
+            if captured_sid["value"] is None:
+                stripped = raw_line.strip()
+                if stripped.startswith("{"):
+                    try:
+                        ev = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        ev = None
+                    if isinstance(ev, dict):
+                        sid = _extract_session_id_from_event(ev)
+                        if sid:
+                            captured_sid["value"] = sid
+            inner_observer(raw_line)
+
+        return _observer
+
+    result = _run_managed_subprocess(
         runner_name="opencode",
         cmd=cmd,
         cwd=cwd,
@@ -1066,8 +1566,11 @@ def run_opencode(
         cancel_event=cancel_event,
         on_process_start=on_process_start,
         on_event=on_event,
-        line_observer=_OpencodeStreamObserver(on_event) if on_event is not None else None,
+        line_observer_factory=_make_observer,
+        max_steps=role.max_steps,
     )
+    result["opencode_session_id"] = captured_sid["value"]
+    return result
 
 
 def _pi_models_has_target(agent_dir: Path, provider: str, model_id: str, expected_base_url: str) -> bool:
@@ -1203,7 +1706,8 @@ def run_pi(
             cancel_event=cancel_event,
             on_process_start=on_process_start,
             on_event=on_event,
-            line_observer=_PiStreamObserver(on_event) if on_event is not None else None,
+            line_observer_factory=lambda on_step: _PiStreamObserver(on_event, on_step_progress=on_step),
+            max_steps=role.max_steps,
         )
     finally:
         if tmp_dir_obj is not None:
@@ -1262,6 +1766,7 @@ def _build_sdk_tools(
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
     extra_env: dict[str, str] | None = None,
     is_orchestrator: bool = False,
+    tool_stats: dict[str, int] | None = None,
 ) -> list[Any]:
     """Build thread-safe tools that resolve all paths/commands explicitly against ``root``."""
 
@@ -1272,11 +1777,25 @@ def _build_sdk_tools(
             except Exception:  # noqa: BLE001
                 pass
         res = fn()
+        res_str = str(res)
+        raw_err = res_str.startswith(("Error:", "Error ", "Denied:", "Search error", "Invalid regex"))
+        is_err, is_denied = _classify_tool_outcome(raw_err, None, res_str)
+        if tool_stats is not None:
+            tool_stats["tool_calls"] = tool_stats.get("tool_calls", 0) + 1
+            if is_err:
+                tool_stats["tool_errors"] = tool_stats.get("tool_errors", 0) + 1
+            if is_denied:
+                tool_stats["tool_denied"] = tool_stats.get("tool_denied", 0) + 1
         if on_event is not None:
             try:
                 on_event(
                     "tool_result",
-                    {"tool": tool_name, "output": sanitize_output(str(res), 4000)},
+                    {
+                        "tool": tool_name,
+                        "is_error": is_err,
+                        "is_denied": is_denied,
+                        "output": sanitize_output(res_str, 4000),
+                    },
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -1545,12 +2064,14 @@ def run_sdk(
         }
 
     root = cwd.resolve()
+    sdk_tool_stats: dict[str, int] = {"tool_calls": 0, "tool_errors": 0, "tool_denied": 0}
     tools = _build_sdk_tools(
         root,
         is_scout=role.is_scout,
         on_event=on_event,
         extra_env=extra_env,
         is_orchestrator=is_orchestrator,
+        tool_stats=sdk_tool_stats,
     )
     system_instructions = (
         f"{role.system_instructions}\n\n"
@@ -1626,8 +2147,12 @@ def run_sdk(
                 turns = len(model_step_indices) + model_steps_no_idx
                 if turns > 0:
                     metrics["turns"] = turns
-                metrics["tool_calls"] = len(seen_tool_ids) + anon_tool_calls
+                metrics["tool_calls"] = max(len(seen_tool_ids) + anon_tool_calls, sdk_tool_stats["tool_calls"])
+                metrics["tool_errors"] = sdk_tool_stats["tool_errors"]
+                metrics["tool_denied"] = sdk_tool_stats["tool_denied"]
             except Exception:  # noqa: BLE001
+                metrics["tool_errors"] = sdk_tool_stats["tool_errors"]
+                metrics["tool_denied"] = sdk_tool_stats["tool_denied"]
                 pass
             if on_event is not None:
                 if text:
@@ -1694,6 +2219,7 @@ def run_worker_backend(
     opencode_extra_config: dict[str, Any] | None = None,
     raw_prompt: bool = False,
     is_orchestrator: bool = False,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     if backend == "opencode":
         return run_opencode(
@@ -1712,6 +2238,7 @@ def run_worker_backend(
             opencode_extra_config=opencode_extra_config,
             raw_prompt=raw_prompt,
             is_orchestrator=is_orchestrator,
+            session_id=session_id,
         )
     if backend == "pi":
         return run_pi(

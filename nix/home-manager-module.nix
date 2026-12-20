@@ -473,7 +473,7 @@ in
     installCliPackages = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Install local-ai-mcp, local-ai-wake, local-ai-worker, local-ai-wave, local-ai-orchestrate, local-ai-dashboard, local-ai-sdk-install, and (if enabled) agy-delegate into home.packages.";
+      description = "Install local-ai-mcp, local-ai-wake, local-ai-worker, local-ai-wave, local-ai-orchestrate, local-ai-dashboard, local-ai-benchmark, local-ai-sdk-install, and (if enabled) agy-delegate into home.packages.";
     };
 
     dashboard = {
@@ -608,6 +608,7 @@ in
           builtPackages.local-ai-wave
           builtPackages.local-ai-orchestrate
           builtPackages.local-ai-dashboard
+          builtPackages.local-ai-benchmark
           builtPackages.local-ai-sdk-install
         ] ++ lib.optional cfg.configureAgyDelegate builtPackages.agy-delegate;
       })

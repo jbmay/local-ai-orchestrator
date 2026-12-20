@@ -375,6 +375,17 @@ class LocalAndHubDashboardTests(unittest.TestCase):
                         body = {"data": [{"id": "demo-model", "status": {"value": "loaded"}}]}
                     elif self.path == "/running":
                         body = {"running": [{"model": "demo-model", "state": "ready"}]}
+                    elif self.path == "/v1/chat/completions":
+                        raw_len = int(self.headers.get("Content-Length") or "0")
+                        if raw_len:
+                            self.rfile.read(raw_len)
+                        time.sleep(0.05)
+                        body = {
+                            "id": "cmpl-dash",
+                            "object": "chat.completion",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 50, "total_tokens": 60},
+                        }
                     else:
                         self.send_response(404)
                         self.end_headers()
@@ -385,6 +396,9 @@ class LocalAndHubDashboardTests(unittest.TestCase):
                     self.send_header("Content-Length", str(len(raw_b)))
                     self.end_headers()
                     self.wfile.write(raw_b)
+
+                def do_POST(self) -> None:  # noqa: N802
+                    self.do_GET()
 
             ep_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockEndpoint)
             ep_port = ep_srv.server_address[1]
@@ -431,6 +445,47 @@ class LocalAndHubDashboardTests(unittest.TestCase):
                     st_ui, body_ui = _http_call(f"{fix.url}/")
                     self.assertEqual(st_ui, 200)
                     self.assertIn(b"Local AI Orchestrator", body_ui)
+                    self.assertIn(b"worker-roles-wrap", body_ui)
+                    self.assertIn(b"work-queues-list", body_ui)
+                    self.assertIn(b"f-project", body_ui)
+                    self.assertIn(b"f-parent", body_ui)
+                    self.assertIn(b"benchmark-btn", body_ui)
+                    self.assertIn(b"agent-box", body_ui)
+                    self.assertIn(b"Agy / Caller Session", body_ui)
+
+                    # Seed completed runs so worker_roles includes EWMA metadata & projected D(k)
+                    s_perf, _ = app.store.register(
+                        tool="run_worker",
+                        role=role,
+                        endpoint=ep,
+                        backend="opencode",
+                        cwd=tmp,
+                        prompt="Perf sample",
+                        effort="medium",
+                        active_slots=1,
+                    )
+                    app.store.finish(
+                        s_perf,
+                        ok=True,
+                        exit_code=0,
+                        duration_s=10.0,
+                        output="perf ok",
+                        metrics={"output_tokens": 1200, "total_tokens": 1500},
+                    )
+                    app.store.upsert_wave_queue(
+                        "wave-local-1",
+                        status="running",
+                        payload={
+                            "backend": "opencode",
+                            "total_slots": 2,
+                            "counts": {"total": 3, "in_flight": 1, "ready": 1, "waiting_deps": 1, "completed": 0, "failed": 0, "skipped": 0},
+                            "roles": [],
+                            "in_flight": [{"id": "t-1", "session_id": "pending", "role": "worker", "endpoint": "gpu", "weight": "normal", "active_slots": 1, "est_dur_s": 10.0, "started_at": "2026-01-01T00:00:00Z", "prompt_preview": "Stream test"}],
+                            "ready": [{"id": "t-2", "weight": "light", "depends_on": [], "prompt_preview": "Queued ready"}],
+                            "waiting_deps": [{"id": "t-3", "weight": "heavy", "depends_on": ["t-1"], "unmet_deps": ["t-1"], "prompt_preview": "Blocked task"}],
+                            "eft_decisions": [{"role": "worker", "candidate_k": 2, "next_task_id": "t-2", "next_task_weight": "light", "ready_count": 1, "admitted": False, "reason": "backed_off_eft", "t_take_s": 14.5, "t_leave_s": 10.0, "faster_roles": ["fast-role"]}],
+                        },
+                    )
 
                     # Register a wave + live session and verify /api/v1/overview and SSE stream
                     sid, handle = app.store.register(
@@ -454,6 +509,17 @@ class LocalAndHubDashboardTests(unittest.TestCase):
                     self.assertTrue(ov["capabilities"]["can_wake"])
                     self.assertEqual(ov["sessions"]["active_count"], 1)
                     self.assertEqual(ov["sessions"]["active"][0]["wave_id"], "wave-local-1")
+                    self.assertIn("worker", ov["roles"])
+                    self.assertTrue(len(ov["worker_roles"]) >= 1)
+                    w_role = next(r for r in ov["worker_roles"] if r["role"] == "worker")
+                    self.assertEqual(w_role["speed_rank"], 1)
+                    self.assertEqual(w_role["samples"], 1)
+                    self.assertAlmostEqual(w_role["ewma_duration_s"], 10.0, places=1)
+                    self.assertAlmostEqual(w_role["ewma_tok_s"], 120.0, places=1)
+                    self.assertTrue(len(w_role["projected_slot_durations"]) >= 1)
+                    self.assertEqual(len(ov["work_queues"]), 1)
+                    self.assertEqual(ov["work_queues"][0]["wave_id"], "wave-local-1")
+                    self.assertEqual(ov["work_queues"][0]["eft_decisions"][0]["reason"], "backed_off_eft")
 
                     # Read SSE stream until done after finishing session in background
                     def _complete() -> None:
@@ -497,6 +563,190 @@ class LocalAndHubDashboardTests(unittest.TestCase):
                     self.assertEqual(st_wake, 200)
                     self.assertTrue(json.loads(body_wake)["ok"])
                     self.assertTrue(wake_marker.is_file())
+
+                    # Project and parent session scoping
+                    proj_alpha = Path(tmp) / "alpha-app"
+                    proj_alpha.mkdir()
+                    (proj_alpha / ".git").mkdir()
+                    proj_beta = Path(tmp) / "beta-api"
+                    proj_beta.mkdir()
+                    s_a, _ = app.store.register(
+                        tool="run_worker",
+                        role=role,
+                        endpoint=ep,
+                        backend="opencode",
+                        cwd=proj_alpha,
+                        prompt="Alpha task",
+                        effort="medium",
+                        parent_session_id="conv-alpha-1",
+                        phase="running",
+                    )
+                    app.store.finish(s_a, ok=True, exit_code=0, duration_s=1.0, output="ok")
+                    app.store.upsert_wave_queue(
+                        "wave-alpha-1",
+                        status="finished",
+                        project="alpha-app",
+                        parent_session_id="conv-alpha-1",
+                        payload={"counts": {"total": 1, "completed": 1, "in_flight": 0, "ready": 0, "waiting_deps": 0}},
+                    )
+                    s_b, _ = app.store.register(
+                        tool="run_worker",
+                        role=role,
+                        endpoint=ep,
+                        backend="opencode",
+                        cwd=proj_beta,
+                        prompt="Beta task",
+                        effort="medium",
+                        parent_session_id="conv-beta-1",
+                        phase="running",
+                    )
+                    app.store.finish(s_b, ok=True, exit_code=0, duration_s=1.0, output="ok")
+
+                    st_proj, body_proj = _http_call(f"{fix.url}/api/v1/overview?project=alpha-app")
+                    self.assertEqual(st_proj, 200)
+                    ov_proj = json.loads(body_proj)
+                    self.assertIn("alpha-app", ov_proj["projects"])
+                    self.assertIn("beta-api", ov_proj["projects"])
+                    self.assertTrue(all(s["project"] == "alpha-app" for s in ov_proj["sessions"]["recent"]))
+                    self.assertEqual([w["wave_id"] for w in ov_proj["work_queues"]], ["wave-alpha-1"])
+
+                    st_par, body_par = _http_call(f"{fix.url}/api/v1/overview?parent_session_id=conv-alpha-1")
+                    self.assertEqual(st_par, 200)
+                    ov_par = json.loads(body_par)
+                    self.assertEqual([s["session_id"] for s in ov_par["sessions"]["recent"]], [s_a])
+                    self.assertEqual([w["wave_id"] for w in ov_par["work_queues"]], ["wave-alpha-1"])
+
+                    # Local benchmark trigger endpoint
+                    st_bench, body_bench = _http_call(
+                        f"{fix.url}/api/v1/benchmark",
+                        method="POST",
+                        body={"mode": "api", "wake": False},
+                    )
+                    self.assertEqual(st_bench, 202)
+                    self.assertTrue(json.loads(body_bench)["started"])
+                    deadline = time.monotonic() + 5.0
+                    bench_done = False
+                    while time.monotonic() < deadline:
+                        _, ov_b_raw = _http_call(f"{fix.url}/api/v1/overview")
+                        ov_b = json.loads(ov_b_raw)
+                        if not ov_b["benchmark_running"] and ov_b.get("last_benchmark") is not None:
+                            bench_done = True
+                            self.assertTrue(ov_b["last_benchmark"]["ok"])
+                            w_after = next(r for r in ov_b["worker_roles"] if r["role"] == "worker")
+                            self.assertIn("1", w_after["by_slots"])
+                            self.assertTrue(w_after["projected_slot_durations"][0]["measured"])
+                            self.assertIsNotNone(w_after["projected_slot_durations"][0]["aggregate_tok_s"])
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(bench_done, "Expected dashboard background benchmark to complete")
+
+                    # 3-level lineage: agy caller -> 2 orchestrators -> leaf workers & waves
+                    orch1_sid, _ = app.store.register(
+                        tool="orchestrate",
+                        role=role,
+                        endpoint=ep,
+                        backend="opencode",
+                        cwd=proj_alpha,
+                        prompt="Orchestrator 1",
+                        effort="medium",
+                        parent_session_id="agy-conv-42",
+                        project="alpha-app",
+                        phase="running",
+                    )
+                    leaf1_sid, _ = app.store.register(
+                        tool="run_parallel_workers",
+                        role=role,
+                        endpoint=ep,
+                        backend="opencode",
+                        cwd=proj_alpha,
+                        prompt="Leaf 1",
+                        effort="medium",
+                        task_id="t1",
+                        wave_id="wave-orch-1",
+                        parent_session_id=orch1_sid,
+                        project="alpha-app",
+                        phase="running",
+                    )
+                    app.store.upsert_wave_queue(
+                        "wave-orch-1",
+                        status="running",
+                        project="alpha-app",
+                        parent_session_id=orch1_sid,
+                        payload={"counts": {"total": 1, "completed": 0, "in_flight": 1, "ready": 0, "waiting_deps": 0}},
+                    )
+                    app.store.finish(leaf1_sid, ok=True, exit_code=0, duration_s=1.0, output="ok")
+                    app.store.finish(orch1_sid, ok=True, exit_code=0, duration_s=2.0, output="done 1")
+
+                    orch2_sid, _ = app.store.register(
+                        tool="orchestrate",
+                        role=role,
+                        endpoint=ep,
+                        backend="opencode",
+                        cwd=proj_alpha,
+                        prompt="Orchestrator 2",
+                        effort="medium",
+                        parent_session_id="agy-conv-42",
+                        project="alpha-app",
+                        phase="running",
+                    )
+                    leaf2_sid, _ = app.store.register(
+                        tool="run_parallel_workers",
+                        role=role,
+                        endpoint=ep,
+                        backend="opencode",
+                        cwd=proj_alpha,
+                        prompt="Leaf 2",
+                        effort="medium",
+                        task_id="t2",
+                        wave_id="wave-orch-2",
+                        parent_session_id=orch2_sid,
+                        project="alpha-app",
+                        phase="running",
+                    )
+                    app.store.upsert_wave_queue(
+                        "wave-orch-2",
+                        status="running",
+                        project="alpha-app",
+                        parent_session_id=orch2_sid,
+                        payload={"counts": {"total": 1, "completed": 0, "in_flight": 1, "ready": 0, "waiting_deps": 0}},
+                    )
+                    app.store.finish(leaf2_sid, ok=True, exit_code=0, duration_s=1.0, output="ok")
+                    app.store.finish(orch2_sid, ok=True, exit_code=0, duration_s=2.0, output="done 2")
+
+                    unrelated_sid, _ = app.store.register(
+                        tool="orchestrate",
+                        role=role,
+                        endpoint=ep,
+                        backend="opencode",
+                        cwd=proj_beta,
+                        prompt="Unrelated",
+                        effort="medium",
+                        parent_session_id="agy-conv-99",
+                        project="beta-api",
+                        phase="running",
+                    )
+                    app.store.finish(unrelated_sid, ok=True, exit_code=0, duration_s=1.0, output="done 99")
+
+                    # Scoping by agy-conv-42 returns BOTH orchestrators, BOTH leaves, and BOTH waves
+                    _, body_root = _http_call(f"{fix.url}/api/v1/overview?parent_session_id=agy-conv-42")
+                    ov_root = json.loads(body_root)
+                    root_sids = {s["session_id"] for s in ov_root["sessions"]["recent"]}
+                    self.assertEqual(root_sids, {orch1_sid, leaf1_sid, orch2_sid, leaf2_sid})
+                    self.assertEqual({w["wave_id"] for w in ov_root["work_queues"]}, {"wave-orch-1", "wave-orch-2"})
+
+                    # Scoping by orch1_sid returns ONLY orch1, leaf1, and wave-orch-1
+                    _, body_o1 = _http_call(f"{fix.url}/api/v1/overview?parent_session_id={orch1_sid}")
+                    ov_o1 = json.loads(body_o1)
+                    self.assertEqual({s["session_id"] for s in ov_o1["sessions"]["recent"]}, {orch1_sid, leaf1_sid})
+                    self.assertEqual([w["wave_id"] for w in ov_o1["work_queues"]], ["wave-orch-1"])
+
+                    # parent_sessions includes agy-conv-42 (with orchestrator_count=2) and both orchestrators
+                    ps_map = {p["id"]: p for p in ov_root["parent_sessions"]}
+                    self.assertEqual(ps_map["agy-conv-42"]["tool"], "agy")
+                    self.assertEqual(ps_map["agy-conv-42"]["orchestrator_count"], 2)
+                    self.assertEqual(ps_map["agy-conv-42"]["child_count"], 2)
+                    self.assertEqual(ps_map[orch1_sid]["root_session_id"], "agy-conv-42")
+                    self.assertEqual(ps_map[orch2_sid]["root_session_id"], "agy-conv-42")
             finally:
                 ep_srv.shutdown()
                 ep_srv.server_close()
@@ -534,11 +784,13 @@ class LocalAndHubDashboardTests(unittest.TestCase):
                 )
                 self.assertEqual(st_badauth, 401)
 
-                # Read-only enforcement on cancel and wake
+                # Read-only enforcement on cancel, wake, and benchmark
                 st_cancel, _ = _http_call(f"{hub.url}/api/v1/sessions/any/cancel", method="POST")
                 self.assertEqual(st_cancel, 403)
                 st_wake, _ = _http_call(f"{hub.url}/api/v1/endpoints/shared-gpu/wake", method="POST")
                 self.assertEqual(st_wake, 403)
+                st_hub_bench, _ = _http_call(f"{hub.url}/api/v1/benchmark", method="POST", body={})
+                self.assertEqual(st_hub_bench, 403)
 
                 # Workstation 1 pushes full transcript + endpoints
                 ws1_db = Path(tmp) / "ws1.db"
@@ -621,9 +873,25 @@ class LocalAndHubDashboardTests(unittest.TestCase):
                     cwd=tmp,
                     prompt="TOP SECRET PROMPT",
                     effort="medium",
+                    parent_session_id="agy-hub-root",
                     phase="running",
                 )
                 ws2_store.append_event(sid2, "text", {"text": "TOP SECRET STREAM"})
+                ws2_store.upsert_wave_queue(
+                    "wave-meta-1",
+                    status="running",
+                    parent_session_id="agy-hub-root",
+                    payload={
+                        "backend": "pi",
+                        "total_slots": 2,
+                        "counts": {"total": 2, "in_flight": 1, "ready": 1, "waiting_deps": 0, "completed": 0, "failed": 0, "skipped": 0},
+                        "roles": [{"role": "worker", "endpoint": "local-ep", "model": "coder", "mode": "edit", "max_concurrency": 2, "contention_factor": 0.45}],
+                        "in_flight": [{"id": "s1", "session_id": sid2, "role": "worker", "endpoint": "local-ep", "weight": "normal", "active_slots": 1, "est_dur_s": 5.0, "started_at": "2026-01-01T00:00:00Z", "prompt_preview": "TOP SECRET ACTIVE PROMPT"}],
+                        "ready": [{"id": "s2", "weight": "light", "depends_on": [], "prompt_preview": "TOP SECRET QUEUED PROMPT"}],
+                        "waiting_deps": [],
+                        "eft_decisions": [],
+                    },
+                )
                 ws2_store.finish(sid2, ok=True, exit_code=0, duration_s=0.8, output="TOP SECRET OUTPUT")
                 ws2_store.close()
 
@@ -637,6 +905,11 @@ class LocalAndHubDashboardTests(unittest.TestCase):
                 self.assertIn("ws-meta", ov["hosts"])
                 self.assertIn("ws-full", ov["endpoints"]["shared-gpu"]["sources"])
                 self.assertTrue(ov["endpoints"]["shared-gpu"]["host_reachable"])
+                self.assertTrue(any(r["role"] == "worker" and not r["configured"] for r in ov["worker_roles"]))
+                hub_wq = next(q for q in ov["work_queues"] if q["wave_id"] == "wave-meta-1")
+                self.assertEqual(hub_wq["in_flight"][0]["prompt_preview"], sessions_mod._REDACTED_TEXT)
+                self.assertEqual(hub_wq["ready"][0]["prompt_preview"], sessions_mod._REDACTED_TEXT)
+                self.assertEqual(hub_wq["root_session_id"], "agy-hub-root")
 
                 _, det1_raw = _http_call(f"{hub.url}/api/v1/sessions/{sid1}")
                 det1 = json.loads(det1_raw)
@@ -649,7 +922,7 @@ class LocalAndHubDashboardTests(unittest.TestCase):
                 self.assertEqual(det2["session"]["output_text"], sessions_mod._REDACTED_TEXT)
                 self.assertFalse(any(e["event_type"] == "text" for e in det2["events"]))
 
-                # Verify stale detection on hub when a remote session stops heartbeating
+                # Verify stale detection on hub when a remote session or wave stops heartbeating
                 hub_app.store.upsert_remote_batch(
                     {
                         "host_id": "ws-stale",
@@ -671,12 +944,24 @@ class LocalAndHubDashboardTests(unittest.TestCase):
                                 "last_heartbeat_at": "2020-01-01T00:00:00Z",
                             }
                         ],
+                        "wave_queues": [
+                            {
+                                "wave_id": "wave-stale-1",
+                                "host_id": "ws-stale",
+                                "status": "running",
+                                "started_at": "2020-01-01T00:00:00Z",
+                                "updated_at": "2020-01-01T00:00:00Z",
+                                "payload": {"counts": {"total": 1, "in_flight": 1, "ready": 0, "waiting_deps": 0, "completed": 0, "failed": 0, "skipped": 0}},
+                            }
+                        ],
                     }
                 )
                 _, ov_stale_raw = _http_call(f"{hub.url}/api/v1/overview")
                 ov_stale = json.loads(ov_stale_raw)
                 stale_sess = next(s for s in ov_stale["sessions"]["active"] if s["session_id"] == "stale-run-1")
                 self.assertEqual(stale_sess["status"], "stale")
+                stale_wq = next(q for q in ov_stale["work_queues"] if q["wave_id"] == "wave-stale-1")
+                self.assertEqual(stale_wq["status"], "stale")
 
     def test_hub_push_fails_open_when_unreachable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -782,6 +1067,272 @@ class CliAndWrapperTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertIn(cfg_mod.__version__, proc.stdout + proc.stderr)
+
+
+class TelemetryAndInspectorTests(unittest.TestCase):
+    def test_classify_tool_outcome_distinguishes_denied_error_and_benign_text(self) -> None:
+        self.assertEqual(runner_mod._classify_tool_outcome(False, "denied", ""), (True, True))
+        self.assertEqual(
+            runner_mod._classify_tool_outcome(False, "completed", "Denied: command not in the read-only scout allowlist."),
+            (True, True),
+        )
+        self.assertEqual(
+            runner_mod._classify_tool_outcome(True, "error", "bash: /etc/shadow: Permission denied"),
+            (True, True),
+        )
+        self.assertEqual(
+            runner_mod._classify_tool_outcome(False, "completed", "exit_code=1\nrm: cannot remove '/x': EACCES"),
+            (True, True),
+        )
+        self.assertEqual(
+            runner_mod._classify_tool_outcome(True, "error", "Error: file not found: missing.py"),
+            (True, False),
+        )
+        # Reading file contents that mention "permission denied" must not false-positive when status is ok.
+        self.assertEqual(
+            runner_mod._classify_tool_outcome(False, "completed", "File: app.py (showing lines 1-5 of 5)\n1: raise PermissionError('permission denied')"),
+            (False, False),
+        )
+
+    def test_opencode_and_pi_context_compaction_and_tool_error_metrics(self) -> None:
+        # OpenCode: turn 1 (15k ctx, denied tool), turn 2 (22k ctx, normal error tool),
+        # turn 3 drops sharply to 6k ctx -> heuristic compaction, turn 4 explicit compaction then 8k ctx.
+        oc_lines = [
+            json.dumps({
+                "type": "tool_use",
+                "part": {
+                    "tool": "bash",
+                    "callID": "c1",
+                    "state": {"status": "denied", "input": {"command": "sudo reboot"}, "error": "Denied: permission denied"},
+                },
+            }),
+            json.dumps({
+                "type": "step_finish",
+                "part": {"tokens": {"input": 5000, "output": 1000, "cache": {"read": 9000}, "total": 15000}},
+            }),
+            json.dumps({
+                "type": "tool_use",
+                "part": {
+                    "tool": "read",
+                    "callID": "c2",
+                    "state": {"status": "error", "input": {"filePath": "nope.py"}, "error": "Error: file not found"},
+                },
+            }),
+            json.dumps({
+                "type": "step_finish",
+                "part": {"tokens": {"input": 6000, "output": 1000, "cache": {"read": 15000}, "total": 22000}},
+            }),
+            json.dumps({
+                "type": "step_finish",
+                "part": {"tokens": {"input": 2000, "output": 500, "cache": {"read": 3500}, "total": 6000}},
+            }),
+            json.dumps({"type": "session.compacted", "reason": "auto"}),
+            json.dumps({
+                "type": "step_finish",
+                "part": {"tokens": {"input": 3000, "output": 500, "cache": {"read": 1000}, "total": 4500}},
+            }),
+        ]
+        oc_events: list[tuple[str, dict[str, object]]] = []
+        oc_obs = runner_mod._OpencodeStreamObserver(lambda et, pl: oc_events.append((et, pl)))
+        for line in oc_lines:
+            oc_obs(line)
+
+        _, parsed_oc_metrics = runner_mod._parse_opencode_jsonl("\n".join(oc_lines))
+        live_oc_metrics = oc_events[-1][1]
+        for m in (live_oc_metrics, parsed_oc_metrics):
+            self.assertEqual(m["turns"], 4)
+            self.assertEqual(m["tool_calls"], 2)
+            self.assertEqual(m["tool_errors"], 2)
+            self.assertEqual(m["tool_denied"], 1)
+            self.assertEqual(m["context_tokens"], 4500)
+            self.assertEqual(m["peak_context_tokens"], 22000)
+            # 1 heuristic drop (22k -> 6k) + 1 explicit compaction (should not double-count 6k -> 4.5k).
+            self.assertEqual(m["compactions"], 2)
+            self.assertEqual(m["total_tokens"], 47500)
+
+        comp_events = [pl for et, pl in oc_events if et == "compaction"]
+        self.assertEqual(len(comp_events), 2)
+        self.assertEqual(comp_events[0]["reason"], "context_drop")
+        self.assertEqual(comp_events[0]["before_tokens"], 22000)
+        self.assertEqual(comp_events[0]["after_tokens"], 6000)
+        self.assertEqual(comp_events[1]["reason"], "auto")
+        self.assertEqual(comp_events[1]["before_tokens"], 6000)
+
+        tool_res_events = [pl for et, pl in oc_events if et == "tool_result"]
+        self.assertEqual(len(tool_res_events), 2)
+        self.assertTrue(tool_res_events[0]["is_denied"])
+        self.assertTrue(tool_res_events[0]["is_error"])
+        self.assertFalse(tool_res_events[1]["is_denied"])
+        self.assertTrue(tool_res_events[1]["is_error"])
+
+        # Pi: verify explicit auto_compaction_end + OpenAI-style inclusive cached input does not double-count context.
+        pi_lines = [
+            json.dumps({"type": "tool_execution_start", "toolCallId": "p1", "toolName": "bash", "args": {"command": "cat /root/x"}}),
+            json.dumps({"type": "tool_execution_end", "toolCallId": "p1", "toolName": "bash", "result": "exit_code=1\nPermission denied", "isError": True}),
+            json.dumps({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "toolCall", "name": "bash"}],
+                    "usage": {"inputTokens": 12000, "cachedTokens": 8000, "outputTokens": 1000, "totalTokens": 13000},
+                },
+            }),
+            json.dumps({"type": "auto_compaction_end", "reason": "threshold", "tokensBefore": 13000, "tokensAfter": 4200, "aborted": False}),
+            json.dumps({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "done"}],
+                    "usage": {"inputTokens": 4500, "cachedTokens": 2000, "outputTokens": 500, "totalTokens": 5000},
+                },
+            }),
+        ]
+        pi_events: list[tuple[str, dict[str, object]]] = []
+        pi_obs = runner_mod._PiStreamObserver(lambda et, pl: pi_events.append((et, pl)))
+        for line in pi_lines:
+            pi_obs(line)
+        _, parsed_pi_metrics = runner_mod._parse_pi_jsonl("\n".join(pi_lines))
+        live_pi_metrics = pi_events[-1][1]
+        for m in (live_pi_metrics, parsed_pi_metrics):
+            self.assertEqual(m["turns"], 2)
+            self.assertEqual(m["tool_errors"], 1)
+            self.assertEqual(m["tool_denied"], 1)
+            self.assertEqual(m["context_tokens"], 5000)
+            self.assertEqual(m["peak_context_tokens"], 13000)
+            self.assertEqual(m["compactions"], 1)
+
+    def test_session_limits_persistence_migration_compaction_sync_and_ui(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_db = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(str(legacy_db))
+            conn.execute(
+                """
+                CREATE TABLE sessions (
+                    session_id TEXT PRIMARY KEY, server_pid INTEGER NOT NULL, worker_pid INTEGER,
+                    tool TEXT NOT NULL, task_id TEXT, role TEXT NOT NULL, mode TEXT NOT NULL,
+                    endpoint TEXT NOT NULL, model TEXT NOT NULL, backend TEXT NOT NULL,
+                    effort TEXT NOT NULL, cwd TEXT NOT NULL, prompt_preview TEXT NOT NULL,
+                    status TEXT NOT NULL, phase TEXT NOT NULL, started_at TEXT NOT NULL,
+                    finished_at TEXT, duration_s REAL, exit_code INTEGER, metrics_json TEXT,
+                    output_text TEXT, output_preview TEXT
+                );
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    session_id, server_pid, worker_pid, tool, task_id, role, mode, endpoint,
+                    model, backend, effort, cwd, prompt_preview, status, phase, started_at
+                ) VALUES ('old-1', 123, NULL, 'run_worker', NULL, 'worker', 'edit', 'ep',
+                          'demo', 'opencode', 'medium', ?, 'Legacy row', 'completed', 'finished', '2026-01-01T00:00:00Z')
+                """,
+                (tmp,),
+            )
+            conn.commit()
+            conn.close()
+
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "state_db": str(legacy_db),
+                        "endpoints": {"ep": {"url": "http://127.0.0.1:19999", "api": "openai"}},
+                        "roles": {
+                            "worker": {
+                                "endpoint": "ep",
+                                "model": "demo",
+                                "mode": "edit",
+                                "max_steps": 33,
+                                "context_window": 131072,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = cfg_mod.load_config(cfg_path)
+            role, ep, _ = cfg.get_role("worker")
+            assert role is not None and ep is not None
+
+            app = dash_mod.DashboardApp(mode="local", config_path=cfg_path, db_path=legacy_db, probe_ttl_seconds=60.0)
+            try:
+                sid, _ = app.store.register(
+                    tool="run_worker",
+                    role=role,
+                    endpoint=ep,
+                    backend="opencode",
+                    cwd=tmp,
+                    prompt="Fresh row",
+                    effort="medium",
+                )
+                stored = app.store.get(sid)
+                self.assertIsNotNone(stored)
+                assert stored is not None
+                self.assertEqual(stored["max_steps"], 33)
+                self.assertEqual(stored["context_window"], 131072)
+
+                # Verify compaction events survive metadata_only pusher sanitization.
+                pusher = sessions_mod._HubPusher(
+                    cfg_mod.DashboardConfig(metadata_only=True, push_url="http://127.0.0.1:1"),
+                    "host-a",
+                )
+                try:
+                    pusher.enqueue_event(
+                        {"session_id": sid, "seq": 1, "ts": "2026-01-01T00:00:01Z", "event_type": "text", "payload": {"text": "secret"}}
+                    )
+                    pusher.enqueue_event(
+                        {"session_id": sid, "seq": 2, "ts": "2026-01-01T00:00:02Z", "event_type": "compaction", "payload": {"reason": "auto", "before_tokens": 20000, "after_tokens": 5000}}
+                    )
+                    self.assertEqual([e["event_type"] for e in pusher._events], ["compaction"])
+                finally:
+                    pusher.stop(timeout=0.5)
+
+                # Verify hub upsert preserves max_steps & context_window.
+                hub_db = Path(tmp) / "hub.db"
+                hub_store = sessions_mod.SessionStore(hub_db, reconcile_local_pids=False)
+                try:
+                    push_row = dict(stored)
+                    push_row["session_id"] = "remote-synced-1"
+                    hub_store.upsert_remote_batch({"host_id": "remote-a", "sessions": [push_row]})
+                    synced = hub_store.get("remote-synced-1")
+                    self.assertIsNotNone(synced)
+                    assert synced is not None
+                    self.assertEqual(synced["max_steps"], 33)
+                    self.assertEqual(synced["context_window"], 131072)
+                finally:
+                    hub_store.close()
+
+                with _DashboardFixture(app) as fx:
+                    # Legacy row gets config-enriched limits on overview & session detail endpoints.
+                    ov = json.loads(urllib.request.urlopen(f"{fx.url}/api/v1/overview", timeout=5).read().decode("utf-8"))
+                    legacy_row = next(s for s in ov["sessions"]["recent"] if s["session_id"] == "old-1")
+                    self.assertEqual(legacy_row["max_steps"], 33)
+                    self.assertEqual(legacy_row["context_window"], 131072)
+
+                    detail = json.loads(urllib.request.urlopen(f"{fx.url}/api/v1/sessions/old-1", timeout=5).read().decode("utf-8"))
+                    self.assertEqual(detail["session"]["max_steps"], 33)
+                    self.assertEqual(detail["session"]["context_window"], 131072)
+
+                    html = urllib.request.urlopen(f"{fx.url}/", timeout=5).read().decode("utf-8")
+                    for needle in (
+                        "tool-call",
+                        "tool-result",
+                        "is-denied",
+                        "is-error",
+                        "ev-compaction",
+                        "summarizeToolInput",
+                        "formatContextSummary",
+                        "groupActiveWorkQueues",
+                        "queue-batch-group",
+                        "queue-batch-head",
+                        "queue-inflight-count",
+                        "data-qgroup",
+                        "No active work queued.",
+                    ):
+                        self.assertIn(needle, html)
+                    self.assertNotIn("expandedFinishedQueues", html)
+            finally:
+                app.close()
 
 
 if __name__ == "__main__":

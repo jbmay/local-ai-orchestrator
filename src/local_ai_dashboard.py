@@ -17,10 +17,12 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
+from local_ai_benchmark import run_role_benchmark
 from local_ai_config import (
     OrchestratorConfig,
     __version__,
     default_hub_db_path,
+    effective_role_concurrency,
     load_config,
     resolve_dashboard_token,
 )
@@ -28,8 +30,21 @@ from local_ai_dashboard_ui import DASHBOARD_HTML
 from local_ai_runner import probe_endpoint
 from local_ai_sessions import SessionStore
 from local_ai_wake import ensure_endpoint_awake
+from local_ai_wave import project_role_slot_durations
 
 MAX_INGEST_BYTES = 10 * 1024 * 1024
+
+
+def _enrich_session_limits(sess: dict[str, Any], cfg: OrchestratorConfig) -> dict[str, Any]:
+    """Fill missing max_steps / context_window from local role config for pre-migration rows."""
+    role_name = str(sess.get("role") or "")
+    role_cfg = cfg.roles.get(role_name) if role_name else None
+    if role_cfg is not None:
+        if sess.get("max_steps") is None and role_cfg.max_steps is not None:
+            sess["max_steps"] = int(role_cfg.max_steps)
+        if sess.get("context_window") is None and role_cfg.context_window is not None:
+            sess["context_window"] = int(role_cfg.context_window)
+    return sess
 
 
 class DashboardApp:
@@ -82,8 +97,17 @@ class DashboardApp:
         self._probe_lock = threading.Lock()
         self._probe_ts = 0.0
         self._probe_cache: dict[str, Any] = {}
+        self._benchmark_lock = threading.Lock()
+        self._benchmark_running = False
+        self._benchmark_thread: threading.Thread | None = None
+        self._last_benchmark: dict[str, Any] | None = None
 
     def close(self) -> None:
+        t: threading.Thread | None
+        with self._benchmark_lock:
+            t = self._benchmark_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=3.0)
         self.store.close()
 
     def notify(self) -> None:
@@ -117,11 +141,169 @@ class DashboardApp:
             self._probe_ts = time.monotonic()
         return cfg, probed
 
+    def _build_worker_roles(
+        self,
+        cfg: OrchestratorConfig,
+        work_queues: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        observed_meta = self.store.get_observed_role_metadata()
+        queue_role_meta: dict[str, dict[str, Any]] = {}
+        for wq in reversed(work_queues):
+            for r_item in wq.get("roles") or []:
+                if isinstance(r_item, dict) and r_item.get("role"):
+                    queue_role_meta[str(r_item["role"])] = r_item
+
+        role_names = sorted(set(cfg.roles.keys()) | set(observed_meta.keys()) | set(queue_role_meta.keys()))
+        if not role_names:
+            return []
+
+        contention_by_role: dict[str, float] = {}
+        for r_name in role_names:
+            if r_name in cfg.roles:
+                r_obj = cfg.roles[r_name]
+                ep_obj = cfg.endpoints.get(r_obj.endpoint)
+                c_val = float(ep_obj.contention_factor) if ep_obj is not None else 0.45
+            elif r_name in queue_role_meta and queue_role_meta[r_name].get("contention_factor") is not None:
+                c_val = float(queue_role_meta[r_name]["contention_factor"])
+            else:
+                c_val = 0.45
+            contention_by_role[r_name] = max(0.0, c_val)
+
+        perf_stats = self.store.get_role_perf_stats(role_names, contention_by_role=contention_by_role)
+
+        active_by_endpoint: dict[str, int] = {}
+        for r_name in role_names:
+            obs = observed_meta.get(r_name) or {}
+            if r_name in cfg.roles:
+                ep_name = cfg.roles[r_name].endpoint
+            else:
+                ep_name = str(obs.get("endpoint") or queue_role_meta.get(r_name, {}).get("endpoint") or "unknown")
+            active_slots = int(obs.get("active_slots") or 0)
+            active_by_endpoint[ep_name] = active_by_endpoint.get(ep_name, 0) + active_slots
+
+        rows: list[dict[str, Any]] = []
+        for r_name in role_names:
+            configured = r_name in cfg.roles
+            obs = observed_meta.get(r_name) or {}
+            q_meta = queue_role_meta.get(r_name) or {}
+            perf = perf_stats.get(r_name) or {}
+
+            if configured:
+                r_obj = cfg.roles[r_name]
+                ep_name = r_obj.endpoint
+                model = r_obj.model_spec
+                mode = r_obj.mode
+                default_effort = r_obj.default_effort
+                max_conc = effective_role_concurrency(r_obj)
+            else:
+                ep_name = str(obs.get("endpoint") or q_meta.get("endpoint") or "unknown")
+                model = str(obs.get("model") or q_meta.get("model") or "unknown")
+                mode = str(obs.get("mode") or q_meta.get("mode") or "edit")
+                default_effort = str(obs.get("effort") or "medium")
+                max_conc = max(1, int(obs.get("observed_max_slots") or 1), int(q_meta.get("max_concurrency") or 1))
+
+            c_factor = contention_by_role.get(r_name, 0.45)
+            samples = int(perf.get("samples") or 0)
+            ewma_dur = perf.get("ewma_duration_s")
+            ewma_tok_s = perf.get("ewma_tok_s")
+            cold_start = not (samples > 0 and ewma_dur is not None)
+            rows.append(
+                {
+                    "role": r_name,
+                    "configured": configured,
+                    "endpoint": ep_name,
+                    "model": model,
+                    "mode": mode,
+                    "default_effort": default_effort,
+                    "max_concurrency": max_conc,
+                    "active_slots": int(obs.get("active_slots") or 0),
+                    "endpoint_active_slots": active_by_endpoint.get(ep_name, 0),
+                    "contention_factor": round(c_factor, 3),
+                    "samples": samples,
+                    "ewma_duration_s": ewma_dur,
+                    "ewma_tok_s": ewma_tok_s,
+                    "by_slots": perf.get("by_slots") or {},
+                    "cold_start": cold_start,
+                    "base_estimate_s": ewma_dur if ewma_dur is not None else 120.0,
+                    "projected_slot_durations": project_role_slot_durations(
+                        ewma_dur,
+                        ewma_tok_s,
+                        c_factor,
+                        max_conc,
+                        by_slots=perf.get("by_slots"),
+                    ),
+                }
+            )
+
+        def _sort_key(item: dict[str, Any]) -> tuple[int, float, float, int, str]:
+            if not item["cold_start"]:
+                dur = float(item["ewma_duration_s"] or 120.0)
+                tok = float(item["ewma_tok_s"] or 0.0)
+                return (0, dur, -tok, int(item["max_concurrency"]), str(item["role"]))
+            conc = int(item["max_concurrency"])
+            return (1, float(conc), 0.0, conc, str(item["role"]))
+
+        rows.sort(key=_sort_key)
+        rank = 1
+        for item in rows:
+            if not item["cold_start"]:
+                item["speed_rank"] = rank
+                rank += 1
+            else:
+                item["speed_rank"] = None
+        return rows
+
+    def start_benchmark(self, options: dict[str, Any] | None = None) -> tuple[bool, int, dict[str, Any]]:
+        if self.mode != "local":
+            return False, 403, {"ok": False, "error": "Role benchmarking is disabled in read-only hub mode."}
+        opts = options or {}
+        with self._benchmark_lock:
+            if self._benchmark_running:
+                return False, 409, {"ok": False, "error": "A role benchmark is already running."}
+            self._benchmark_running = True
+
+        cfg = load_config(self.config_path)
+
+        def _worker() -> None:
+            try:
+                _, report = run_role_benchmark(
+                    cfg,
+                    self.store,
+                    role_names=opts.get("roles") if isinstance(opts.get("roles"), list) else None,
+                    mode=str(opts.get("mode") or "api"),
+                    samples=int(opts.get("samples", 1)),
+                    max_tokens=int(opts.get("max_tokens", 384)),
+                    baseline_task_tokens=int(opts.get("baseline_task_tokens", 4000)),
+                    test_concurrency=bool(opts.get("test_concurrency", True)),
+                    backend=opts.get("backend"),
+                    wake=bool(opts.get("wake", True)),
+                    seed_store=bool(opts.get("seed_store", True)),
+                    timeout_seconds=int(opts.get("timeout_seconds", 180)),
+                )
+                with self._benchmark_lock:
+                    self._last_benchmark = report
+            except Exception as exc:  # noqa: BLE001
+                with self._benchmark_lock:
+                    self._last_benchmark = {"ok": False, "error": str(exc)}
+            finally:
+                with self._benchmark_lock:
+                    self._benchmark_running = False
+                self.notify()
+
+        th = threading.Thread(target=_worker, name="local-ai-dashboard-benchmark", daemon=True)
+        with self._benchmark_lock:
+            self._benchmark_thread = th
+        th.start()
+        self.notify()
+        return True, 202, {"ok": True, "started": True}
+
     def build_overview(
         self,
         *,
         force_probe: bool = False,
         host_id: str | None = None,
+        project: str | None = None,
+        parent_session_id: str | None = None,
         role: str | None = None,
         status: str | None = None,
         backend: str | None = None,
@@ -166,16 +348,32 @@ class DashboardApp:
         sessions = self.store.snapshot(
             recent_limit=min(self.max_finished_rows, 200),
             host_id=host_id or None,
+            project=project or None,
+            parent_session_id=parent_session_id or None,
             role=role or None,
             status=status or None,
             backend=backend or None,
             stale_after_seconds=self.stale_seconds if self.mode == "hub" else None,
         )
 
+        work_queues = self.store.list_wave_queues(
+            recent_limit=8,
+            host_id=host_id or None,
+            project=project or None,
+            parent_session_id=parent_session_id or None,
+            stale_after_seconds=self.stale_seconds if self.mode == "hub" else None,
+        )
+        worker_roles = self._build_worker_roles(cfg, work_queues)
+
         all_roles = set(cfg.roles.keys())
         for item in sessions["active"] + sessions["recent"]:
+            _enrich_session_limits(item, cfg)
             if item.get("role"):
                 all_roles.add(str(item["role"]))
+
+        with self._benchmark_lock:
+            benchmark_running = self._benchmark_running
+            last_benchmark = self._last_benchmark
 
         return {
             "mode": self.mode,
@@ -184,11 +382,18 @@ class DashboardApp:
             "capabilities": {
                 "can_cancel": self.mode == "local",
                 "can_wake": self.mode == "local",
+                "can_benchmark": self.mode == "local",
             },
             "endpoints": merged_endpoints,
             "sessions": sessions,
             "hosts": self.store.list_hosts(),
+            "projects": self.store.list_projects(),
+            "parent_sessions": self.store.list_parent_sessions(),
             "roles": sorted(all_roles),
+            "worker_roles": worker_roles,
+            "work_queues": work_queues,
+            "benchmark_running": benchmark_running,
+            "last_benchmark": last_benchmark,
         }
 
     def get_session_payload(
@@ -203,6 +408,8 @@ class DashboardApp:
         sess = self.store.get(session_id, include_full_output=True)
         if sess is None:
             return None
+        if sess.get("max_steps") is None or sess.get("context_window") is None:
+            _enrich_session_limits(sess, load_config(self.config_path))
         events = self.store.list_events(session_id, after_seq=after_seq, limit=limit)
         return {"session": sess, "events": events}
 
@@ -327,6 +534,8 @@ class _DashboardHandler(http.server.BaseHTTPRequestHandler):
             ov = app.build_overview(
                 force_probe=force,
                 host_id=(query.get("host_id") or [None])[0],
+                project=(query.get("project") or [None])[0],
+                parent_session_id=(query.get("parent_session_id") or [None])[0],
                 role=(query.get("role") or [None])[0],
                 status=(query.get("status") or [None])[0],
                 backend=(query.get("backend") or [None])[0],
@@ -382,6 +591,18 @@ class _DashboardHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if not self._check_ui_auth(query):
+            return
+
+        if path == "/api/v1/benchmark":
+            raw_len = (self.headers.get("Content-Length") or "").strip()
+            if not raw_len or raw_len == "0":
+                opts: dict[str, Any] = {}
+            else:
+                ok_body, opts = self._read_json_body()
+                if not ok_body:
+                    return
+            _, code, payload = app.start_benchmark(opts)
+            self._send_json(code, payload)
             return
 
         if path.startswith("/api/v1/sessions/") and path.endswith("/cancel"):
@@ -449,6 +670,8 @@ class _DashboardHandler(http.server.BaseHTTPRequestHandler):
                 if sess is None:
                     self._sse_write(f"event: error\ndata: {json.dumps({'error': 'Session not found'})}\n\n")
                     return
+                if sess.get("max_steps") is None or sess.get("context_window") is None:
+                    _enrich_session_limits(sess, load_config(app.config_path))
 
                 sig = json.dumps(
                     {
@@ -509,12 +732,22 @@ class _DashboardHandler(http.server.BaseHTTPRequestHandler):
                 ],
                 "recent": [s.get("session_id") + ":" + str(s.get("status")) for s in ov["sessions"]["recent"]],
                 "hosts": ov["hosts"],
+                "projects": ov.get("projects"),
+                "parent_sessions": ov.get("parent_sessions"),
+                "benchmark_running": ov.get("benchmark_running"),
+                "last_benchmark": ov.get("last_benchmark"),
+                "worker_roles": ov.get("worker_roles"),
+                "work_queues": ov.get("work_queues"),
             }
             digest = hashlib.sha256(
                 json.dumps(digest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
             ).hexdigest()
 
-            if digest != last_digest or (ov["sessions"]["active_count"] > 0 and now_mono - last_push_mono >= 5.0):
+            has_active_queue = any(
+                wq.get("status") in ("preflight", "running")
+                for wq in (ov.get("work_queues") or [])
+            )
+            if digest != last_digest or ((ov["sessions"]["active_count"] > 0 or has_active_queue or ov.get("benchmark_running")) and now_mono - last_push_mono >= 5.0):
                 if not self._sse_write(f"event: overview\ndata: {json.dumps(ov, separators=(',', ':'))}\n\n"):
                     return
                 last_digest = digest

@@ -28,10 +28,11 @@ chmod +x "$REPO_ROOT"/bin/local-ai-mcp \
   "$REPO_ROOT"/bin/local-ai-wave \
   "$REPO_ROOT"/bin/local-ai-orchestrate \
   "$REPO_ROOT"/bin/local-ai-dashboard \
+  "$REPO_ROOT"/bin/local-ai-benchmark \
   "$REPO_ROOT"/bin/local-ai-sdk-install \
   "$REPO_ROOT"/bin/agy-delegate
 
-for tool in local-ai-mcp local-ai-wake local-ai-worker local-ai-wave local-ai-orchestrate local-ai-dashboard local-ai-sdk-install agy-delegate; do
+for tool in local-ai-mcp local-ai-wake local-ai-worker local-ai-wave local-ai-orchestrate local-ai-dashboard local-ai-benchmark local-ai-sdk-install agy-delegate; do
   ln -sfn "$REPO_ROOT/bin/$tool" "$BIN_DIR/$tool"
 done
 
@@ -106,7 +107,7 @@ manifest_path.write_text(json.dumps(manifest_data, indent=2) + "\n", encoding="u
 PY
 
 echo "Installed local-ai-orchestrator:"
-echo "  CLI/MCP binaries: $BIN_DIR/{local-ai-mcp,local-ai-wake,local-ai-worker,local-ai-wave,local-ai-orchestrate,local-ai-dashboard,local-ai-sdk-install,agy-delegate}"
+echo "  CLI/MCP binaries: $BIN_DIR/{local-ai-mcp,local-ai-wake,local-ai-worker,local-ai-wave,local-ai-orchestrate,local-ai-dashboard,local-ai-benchmark,local-ai-sdk-install,agy-delegate}"
 echo "  agy plugin:       $PLUGIN_DIR"
 echo "  OpenCode agents:  $OPENCODE_AGENTS_DIR/local-{scout,worker,orchestrator}.md"
 echo "  Config:           $CONFIG_FILE"

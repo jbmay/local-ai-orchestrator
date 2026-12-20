@@ -58,7 +58,7 @@ class ConfigAndSchemaTests(unittest.TestCase):
         names = [t["name"] for t in tools]
         self.assertEqual(
             names,
-            ["local_ai_status", "run_worker", "run_parallel_workers", "wake_endpoint", "worker_session"],
+            ["local_ai_status", "run_worker", "run_parallel_workers", "wake_endpoint", "worker_session", "benchmark_roles"],
         )
 
         run_worker = next(t for t in tools if t["name"] == "run_worker")
@@ -212,7 +212,9 @@ class ConfigAndSchemaTests(unittest.TestCase):
         )
         assert list_resp is not None
         tools = list_resp["result"]["tools"]
-        self.assertEqual(len(tools), 5)
+        self.assertEqual(len(tools), 6)
+        tool_names = {t["name"] for t in tools}
+        self.assertIn("benchmark_roles", tool_names)
         for tool_name in ("local_ai_status", "run_worker", "run_parallel_workers", "worker_session"):
             tool_def = next(t for t in tools if t["name"] == tool_name)
             self.assertIn("timeout or disconnect", tool_def["description"].lower())

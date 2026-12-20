@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from local_ai_benchmark import BENCHMARK_MODES, run_role_benchmark
 from local_ai_config import (
     BACKENDS,
     EFFORT_LEVELS,
@@ -206,6 +207,14 @@ def build_tools_schema(cfg: OrchestratorConfig) -> list[dict[str, Any]]:
                             f"max {cfg.max_timeout_seconds}s)."
                         ),
                     },
+                    "project": {
+                        "type": "string",
+                        "description": "Optional project tag for dashboard filtering (defaults to git/cwd root name).",
+                    },
+                    "parent_session_id": {
+                        "type": "string",
+                        "description": "Optional parent agy conversation or orchestrator session ID for dashboard grouping.",
+                    },
                 },
                 "required": ["role", "prompt"],
                 "additionalProperties": False,
@@ -295,6 +304,14 @@ def build_tools_schema(cfg: OrchestratorConfig) -> list[dict[str, Any]]:
                             f"max {cfg.max_timeout_seconds}s)."
                         ),
                     },
+                    "project": {
+                        "type": "string",
+                        "description": "Optional project tag for dashboard filtering (defaults to git/cwd root name).",
+                    },
+                    "parent_session_id": {
+                        "type": "string",
+                        "description": "Optional parent agy conversation or orchestrator session ID for dashboard grouping.",
+                    },
                 },
                 "required": ["tasks"],
                 "additionalProperties": False,
@@ -352,6 +369,76 @@ def build_tools_schema(cfg: OrchestratorConfig) -> list[dict[str, Any]]:
                     },
                 },
                 "required": ["action"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "benchmark_roles",
+            "description": (
+                "Run an out-of-band baseline benchmark across configured roles to measure tok/s, "
+                "scaled 1-slot task duration, and optional multi-slot contention, seeding SQLite EWMA stats "
+                "for dynamic EFT scheduling and dashboard visibility."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "roles": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": role_prop,
+                        "description": "Subset of role names to benchmark (defaults to all configured roles).",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": list(BENCHMARK_MODES),
+                        "default": "api",
+                        "description": "'api' runs fast direct /v1/chat/completions probes; 'worker' runs a small read-only harness task.",
+                    },
+                    "samples": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 5,
+                        "default": 1,
+                        "description": "Sequential probe samples per role (api mode).",
+                    },
+                    "max_tokens": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 2048,
+                        "default": 384,
+                        "description": "Maximum completion tokens per API probe.",
+                    },
+                    "baseline_task_tokens": {
+                        "type": "integer",
+                        "minimum": 500,
+                        "maximum": 20000,
+                        "default": 4000,
+                        "description": "Representative task token volume used to scale measured tok/s into seeded D(1) seconds.",
+                    },
+                    "test_concurrency": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Sweep concurrency k=1..max_concurrency on multi-slot roles to measure real per-k tok/s curves.",
+                    },
+                    "backend": backend_prop,
+                    "wake": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Wake endpoints before benchmarking if configured.",
+                    },
+                    "seed_store": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Record seeded baseline samples in SQLite so EFT scheduling uses them immediately.",
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 30,
+                        "maximum": cfg.max_timeout_seconds,
+                        "default": 180,
+                        "description": "Per-probe timeout in seconds.",
+                    },
+                },
                 "additionalProperties": False,
             },
         },
@@ -459,6 +546,8 @@ def tool_run_worker(cfg: OrchestratorConfig, args: dict[str, Any]) -> tuple[bool
         prompt=prompt,
         effort=effort,
         phase="starting",
+        parent_session_id=str(args["parent_session_id"]).strip() if isinstance(args.get("parent_session_id"), str) and args["parent_session_id"].strip() else None,
+        project=str(args["project"]).strip() if isinstance(args.get("project"), str) and args["project"].strip() else None,
     )
     finished = False
 
@@ -597,6 +686,8 @@ def tool_run_parallel_workers(cfg: OrchestratorConfig, args: dict[str, Any]) -> 
         wake=bool(args.get("wake", True)),
         timeout_seconds=int(raw_timeout) if raw_timeout is not None else None,
         tool_name="run_parallel_workers",
+        project=str(args["project"]).strip() if isinstance(args.get("project"), str) and args["project"].strip() else None,
+        parent_session_id=str(args["parent_session_id"]).strip() if isinstance(args.get("parent_session_id"), str) and args["parent_session_id"].strip() else None,
     )
 
 
@@ -675,12 +766,35 @@ def tool_worker_session(cfg: OrchestratorConfig, args: dict[str, Any]) -> tuple[
     return ok, json.dumps({"message": msg, "session": row}, indent=2)
 
 
+def tool_benchmark_roles(cfg: OrchestratorConfig, args: dict[str, Any]) -> tuple[bool, str]:
+    raw_roles = args.get("roles")
+    if raw_roles is not None and (not isinstance(raw_roles, list) or not all(isinstance(r, str) for r in raw_roles)):
+        return False, "'roles' must be an array of role name strings."
+    store = get_session_store(cfg)
+    ok, report = run_role_benchmark(
+        cfg,
+        store,
+        role_names=raw_roles,
+        mode=str(args.get("mode") or "api"),
+        samples=int(args.get("samples", 1)),
+        max_tokens=int(args.get("max_tokens", 384)),
+        baseline_task_tokens=int(args.get("baseline_task_tokens", 4000)),
+        test_concurrency=bool(args.get("test_concurrency", True)),
+        backend=args.get("backend"),
+        wake=bool(args.get("wake", True)),
+        seed_store=bool(args.get("seed_store", True)),
+        timeout_seconds=int(args.get("timeout_seconds", 180)),
+    )
+    return ok, json.dumps(report, indent=2)
+
+
 TOOL_HANDLERS = {
     "local_ai_status": tool_local_ai_status,
     "run_worker": tool_run_worker,
     "run_parallel_workers": tool_run_parallel_workers,
     "wake_endpoint": tool_wake_endpoint,
     "worker_session": tool_worker_session,
+    "benchmark_roles": tool_benchmark_roles,
 }
 
 
@@ -740,7 +854,7 @@ def handle_request(msg: dict[str, Any], cfg: OrchestratorConfig | None = None) -
         progress_token = meta.get("progressToken")
         stop_heartbeat = threading.Event()
         heartbeat_thread: threading.Thread | None = None
-        if progress_token is not None and name in ("run_worker", "run_parallel_workers", "worker_session"):
+        if progress_token is not None and name in ("run_worker", "run_parallel_workers", "worker_session", "benchmark_roles"):
             started_hb = time.monotonic()
 
             def _emit_progress() -> None:

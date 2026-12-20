@@ -43,6 +43,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backend", choices=BACKENDS, default=None, help="Execution backend override.")
     parser.add_argument("--timeout", type=int, default=None, help="Execution timeout in seconds.")
     parser.add_argument("--no-wake", action="store_true", help="Skip endpoint wake pre-flight.")
+    parser.add_argument("--parent-session-id", default=None, help="Optional parent caller/orchestrator session ID.")
+    parser.add_argument("--project", default=None, help="Optional project tag for dashboard filtering.")
     parser.add_argument("role", nargs="?", default=None, help="Configured role name from config.json.")
     parser.add_argument("prompt", nargs="*", help="Prompt text (or pass via stdin).")
 
@@ -142,6 +144,12 @@ def main(argv: list[str] | None = None) -> int:
         prompt=prompt,
         effort=effort,
         phase="starting",
+        parent_session_id=(
+            args.parent_session_id.strip()
+            if isinstance(args.parent_session_id, str) and args.parent_session_id.strip()
+            else None
+        ),
+        project=args.project.strip() if isinstance(args.project, str) and args.project.strip() else None,
     )
     finished = False
 

@@ -19,8 +19,10 @@ from local_ai_config import (
     EndpointConfig,
     RoleConfig,
     default_host_id,
+    derive_project_name,
     http_request_json,
     parent_session_id_from_env,
+    root_session_id_from_env,
     sanitize_output,
 )
 
@@ -107,6 +109,7 @@ class _HubPusher:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._wave_queues: dict[str, dict[str, Any]] = {}
         self._events: deque[dict[str, Any]] = deque(maxlen=2000)
         self._endpoints: dict[str, Any] | None = None
         self._active_ids: set[str] = set()
@@ -130,6 +133,33 @@ class _HubPusher:
             if copied.get("output_text") is not None:
                 copied["output_text"] = _REDACTED_TEXT
         return copied
+
+    def _sanitize_wave_queue(self, row: dict[str, Any]) -> dict[str, Any]:
+        copied: dict[str, Any] = json.loads(json.dumps(row))
+        copied["host_id"] = copied.get("host_id") or self.host_id
+        if self.metadata_only:
+            payload = copied.get("payload")
+            if isinstance(payload, dict):
+                for bucket in ("in_flight", "ready", "waiting_deps"):
+                    items = payload.get(bucket)
+                    if isinstance(items, list):
+                        for item in items:
+                            if isinstance(item, dict) and "prompt_preview" in item:
+                                item["prompt_preview"] = _REDACTED_TEXT
+        return copied
+
+    def enqueue_wave_queue(self, row: dict[str, Any]) -> None:
+        wid = str(row.get("wave_id") or "")
+        if not wid:
+            return
+        sanitized = self._sanitize_wave_queue(row)
+        with self._cond:
+            if self._stop:
+                return
+            self._ensure_started()
+            self._wave_queues[wid] = sanitized
+            self._idle = False
+            self._cond.notify_all()
 
     def enqueue_session(self, row: dict[str, Any], *, is_active: bool) -> None:
         sid = str(row.get("session_id") or "")
@@ -170,7 +200,7 @@ class _HubPusher:
             self._cond.notify_all()
 
     def _has_pending_locked(self) -> bool:
-        return bool(self._sessions or self._events or self._endpoints is not None)
+        return bool(self._sessions or self._wave_queues or self._events or self._endpoints is not None)
 
     def _build_headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -190,6 +220,8 @@ class _HubPusher:
 
             sessions = list(self._sessions.values())
             self._sessions.clear()
+            wave_queues = list(self._wave_queues.values())
+            self._wave_queues.clear()
             events = list(self._events)
             self._events.clear()
             endpoints = self._endpoints
@@ -205,6 +237,8 @@ class _HubPusher:
             "events": events,
             "heartbeats": heartbeats,
         }
+        if wave_queues:
+            payload["wave_queues"] = wave_queues
         if endpoints is not None:
             payload["endpoints"] = endpoints
 
@@ -340,12 +374,16 @@ class SessionStore:
                 output_text TEXT,
                 output_preview TEXT,
                 host_id TEXT NOT NULL DEFAULT '',
+                project TEXT NOT NULL DEFAULT '',
                 wave_id TEXT,
                 parent_session_id TEXT,
+                root_session_id TEXT,
                 last_heartbeat_at TEXT,
                 event_bytes INTEGER NOT NULL DEFAULT 0,
                 events_truncated INTEGER NOT NULL DEFAULT 0,
-                active_slots INTEGER
+                active_slots INTEGER,
+                max_steps INTEGER,
+                context_window INTEGER
             );
             """
         )
@@ -355,12 +393,16 @@ class SessionStore:
         }
         migrations = (
             ("host_id", "TEXT NOT NULL DEFAULT ''"),
+            ("project", "TEXT NOT NULL DEFAULT ''"),
             ("wave_id", "TEXT"),
             ("parent_session_id", "TEXT"),
+            ("root_session_id", "TEXT"),
             ("last_heartbeat_at", "TEXT"),
             ("event_bytes", "INTEGER NOT NULL DEFAULT 0"),
             ("events_truncated", "INTEGER NOT NULL DEFAULT 0"),
             ("active_slots", "INTEGER"),
+            ("max_steps", "INTEGER"),
+            ("context_window", "INTEGER"),
         )
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
@@ -368,6 +410,22 @@ class SessionStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);"
         )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_root ON sessions(root_session_id);"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project);"
+        )
+
+        # Backfill legacy session rows missing a derived project name.
+        missing_proj = self._conn.execute(
+            "SELECT session_id, cwd FROM sessions WHERE project = '' OR project IS NULL"
+        ).fetchall()
+        for r in missing_proj:
+            self._conn.execute(
+                "UPDATE sessions SET project = ? WHERE session_id = ?",
+                (derive_project_name(r["cwd"]), r["session_id"]),
+            )
 
         self._conn.execute(
             """
@@ -396,6 +454,71 @@ class SessionStore:
             );
             """
         )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS wave_queues (
+                wave_id TEXT PRIMARY KEY,
+                host_id TEXT NOT NULL,
+                project TEXT NOT NULL DEFAULT '',
+                parent_session_id TEXT,
+                root_session_id TEXT,
+                status TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT,
+                payload_json TEXT NOT NULL
+            );
+            """
+        )
+        wq_cols = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(wave_queues)").fetchall()
+        }
+        for col_name, col_def in (
+            ("project", "TEXT NOT NULL DEFAULT ''"),
+            ("parent_session_id", "TEXT"),
+            ("root_session_id", "TEXT"),
+        ):
+            if col_name not in wq_cols:
+                self._conn.execute(f"ALTER TABLE wave_queues ADD COLUMN {col_name} {col_def};")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_wave_queues_status_updated ON wave_queues(status, updated_at);"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_wave_queues_project ON wave_queues(project);"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_wave_queues_root ON wave_queues(root_session_id);"
+        )
+
+        # Backfill root_session_id for legacy sessions/wave_queues that only stored parent_session_id.
+        missing_roots = self._conn.execute(
+            """
+            SELECT session_id, parent_session_id FROM sessions
+            WHERE parent_session_id IS NOT NULL AND parent_session_id != ''
+              AND (root_session_id IS NULL OR root_session_id = '')
+            """
+        ).fetchall()
+        for r in missing_roots:
+            resolved_root = self._resolve_root_session_id_locked(r["parent_session_id"], None)
+            if resolved_root:
+                self._conn.execute(
+                    "UPDATE sessions SET root_session_id = ? WHERE session_id = ?",
+                    (resolved_root, r["session_id"]),
+                )
+        missing_wq_roots = self._conn.execute(
+            """
+            SELECT wave_id, parent_session_id FROM wave_queues
+            WHERE parent_session_id IS NOT NULL AND parent_session_id != ''
+              AND (root_session_id IS NULL OR root_session_id = '')
+            """
+        ).fetchall()
+        for r in missing_wq_roots:
+            resolved_root = self._resolve_root_session_id_locked(r["parent_session_id"], None)
+            if resolved_root:
+                self._conn.execute(
+                    "UPDATE wave_queues SET root_session_id = ? WHERE wave_id = ?",
+                    (resolved_root, r["wave_id"]),
+                )
         self._conn.commit()
 
     def close(self) -> None:
@@ -464,12 +587,39 @@ class SessionStore:
                                 is_active=updated["status"] in ("running", "orphaned_running"),
                             )
 
+    def _resolve_root_session_id_locked(
+        self,
+        parent_id: str | None,
+        explicit_root: str | None,
+    ) -> str | None:
+        if isinstance(explicit_root, str) and explicit_root.strip():
+            return explicit_root.strip()
+        if isinstance(parent_id, str) and parent_id.strip():
+            pid = parent_id.strip()
+            p_row = self._conn.execute(
+                "SELECT parent_session_id, root_session_id FROM sessions WHERE session_id = ?",
+                (pid,),
+            ).fetchone()
+            if p_row is not None:
+                r_val = str(p_row["root_session_id"] or "").strip()
+                if r_val:
+                    return r_val
+                p_val = str(p_row["parent_session_id"] or "").strip()
+                if p_val:
+                    return p_val
+            return pid
+        return root_session_id_from_env()
+
     def _row_to_push_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        proj = row["project"] if "project" in keys and row["project"] else derive_project_name(row["cwd"])
         return {
             "session_id": row["session_id"],
             "host_id": row["host_id"] or self.host_id,
+            "project": proj,
             "wave_id": row["wave_id"],
-            "parent_session_id": row["parent_session_id"] if "parent_session_id" in row.keys() else None,
+            "parent_session_id": row["parent_session_id"] if "parent_session_id" in keys else None,
+            "root_session_id": row["root_session_id"] if "root_session_id" in keys else None,
             "server_pid": row["server_pid"],
             "worker_pid": row["worker_pid"],
             "tool": row["tool"],
@@ -494,7 +644,9 @@ class SessionStore:
             "output_preview": row["output_preview"],
             "event_bytes": row["event_bytes"],
             "events_truncated": row["events_truncated"],
-            "active_slots": row["active_slots"] if "active_slots" in row.keys() else None,
+            "active_slots": row["active_slots"] if "active_slots" in keys else None,
+            "max_steps": row["max_steps"] if "max_steps" in keys else None,
+            "context_window": row["context_window"] if "context_window" in keys else None,
         }
 
     def _push_session_locked(self, session_id: str) -> None:
@@ -649,6 +801,8 @@ class SessionStore:
         phase: str = "starting",
         wave_id: str | None = None,
         parent_session_id: str | None = None,
+        root_session_id: str | None = None,
+        project: str | None = None,
         active_slots: int | None = None,
     ) -> tuple[str, LiveSessionHandle]:
         with self._lock:
@@ -664,6 +818,8 @@ class SessionStore:
             resolved_parent = (
                 parent_session_id if parent_session_id is not None else parent_session_id_from_env()
             )
+            resolved_root = self._resolve_root_session_id_locked(resolved_parent, root_session_id)
+            resolved_project = derive_project_name(cwd, explicit_project=project)
             handle = LiveSessionHandle(session_id=session_id, started_mono=time.monotonic())
             self._live[session_id] = handle
             self._event_seq[session_id] = 0
@@ -674,9 +830,9 @@ class SessionStore:
                     session_id, server_pid, worker_pid, tool, task_id,
                     role, mode, endpoint, model, backend, effort, cwd,
                     prompt_preview, status, phase, started_at,
-                    host_id, wave_id, parent_session_id, last_heartbeat_at,
-                    event_bytes, events_truncated, active_slots
-                ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, 0, 0, ?)
+                    host_id, project, wave_id, parent_session_id, root_session_id, last_heartbeat_at,
+                    event_bytes, events_truncated, active_slots, max_steps, context_window
+                ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -694,10 +850,14 @@ class SessionStore:
                     phase,
                     started_at,
                     self.host_id,
+                    resolved_project,
                     wave_id,
                     resolved_parent,
+                    resolved_root,
                     started_at,
                     int(active_slots) if active_slots is not None else None,
+                    int(role.max_steps) if role.max_steps is not None else None,
+                    int(role.context_window) if role.context_window is not None else None,
                 ),
             )
             self._conn.commit()
@@ -768,6 +928,23 @@ class SessionStore:
             """
         )
 
+    def update_active_slots(self, session_id: str, active_slots: int) -> None:
+        slots = max(1, int(active_slots))
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE sessions
+                SET active_slots = CASE
+                    WHEN active_slots IS NULL OR active_slots < ? THEN ?
+                    ELSE active_slots
+                END
+                WHERE session_id = ?
+                """,
+                (slots, slots, session_id),
+            )
+            self._conn.commit()
+            self._push_session_locked(session_id)
+
     def finish(
         self,
         session_id: str,
@@ -778,6 +955,7 @@ class SessionStore:
         output: str,
         metrics: dict[str, Any] | None = None,
         cancelled: bool = False,
+        active_slots: int | None = None,
     ) -> None:
         with self._lock:
             handle = self._live.get(session_id)
@@ -825,7 +1003,8 @@ class SessionStore:
                     exit_code = ?,
                     metrics_json = COALESCE(?, metrics_json),
                     output_text = ?,
-                    output_preview = ?
+                    output_preview = ?,
+                    active_slots = COALESCE(?, active_slots)
                 WHERE session_id = ?
                 """,
                 (
@@ -837,6 +1016,7 @@ class SessionStore:
                     metrics_json,
                     output,
                     output_preview,
+                    max(1, int(active_slots)) if active_slots is not None else None,
                     session_id,
                 ),
             )
@@ -869,8 +1049,10 @@ class SessionStore:
         data: dict[str, Any] = {
             "session_id": row["session_id"],
             "host_id": (row["host_id"] if "host_id" in keys else "") or self.host_id,
+            "project": (row["project"] if "project" in keys and row["project"] else derive_project_name(row["cwd"])),
             "wave_id": row["wave_id"] if "wave_id" in keys else None,
             "parent_session_id": row["parent_session_id"] if "parent_session_id" in keys else None,
+            "root_session_id": row["root_session_id"] if "root_session_id" in keys else None,
             "server_pid": row["server_pid"],
             "worker_pid": row["worker_pid"],
             "tool": row["tool"],
@@ -889,6 +1071,8 @@ class SessionStore:
             "last_heartbeat_at": row["last_heartbeat_at"] if "last_heartbeat_at" in keys else None,
             "events_truncated": bool(row["events_truncated"]) if "events_truncated" in keys else False,
             "active_slots": row["active_slots"] if "active_slots" in keys else None,
+            "max_steps": row["max_steps"] if "max_steps" in keys else None,
+            "context_window": row["context_window"] if "context_window" in keys else None,
             "metrics": metrics,
         }
 
@@ -966,9 +1150,314 @@ class SessionStore:
             hosts = {str(r["host_id"]) for r in rows}
             ep_rows = self._conn.execute("SELECT DISTINCT host_id FROM host_endpoints").fetchall()
             hosts.update(str(r["host_id"]) for r in ep_rows if r["host_id"])
+            wq_rows = self._conn.execute("SELECT DISTINCT host_id FROM wave_queues WHERE host_id != ''").fetchall()
+            hosts.update(str(r["host_id"]) for r in wq_rows if r["host_id"])
             if not hosts and self.host_id:
                 hosts.add(self.host_id)
             return sorted(hosts)
+
+    def _prune_wave_queues_locked(self, max_finished: int = 20) -> None:
+        keep = max(1, int(max_finished))
+        self._conn.execute(
+            """
+            DELETE FROM wave_queues
+            WHERE status = 'finished'
+              AND wave_id NOT IN (
+                  SELECT wave_id
+                  FROM wave_queues
+                  WHERE status = 'finished'
+                  ORDER BY COALESCE(finished_at, updated_at, started_at) DESC, rowid DESC
+                  LIMIT ?
+              )
+            """,
+            (keep,),
+        )
+
+    def list_projects(self) -> list[str]:
+        with self._lock:
+            s_rows = self._conn.execute(
+                "SELECT DISTINCT project FROM sessions WHERE project != ''"
+            ).fetchall()
+            w_rows = self._conn.execute(
+                "SELECT DISTINCT project FROM wave_queues WHERE project != ''"
+            ).fetchall()
+            projects = {str(r["project"]) for r in [*s_rows, *w_rows] if r["project"]}
+            return sorted(projects)
+
+    def list_parent_sessions(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT session_id, tool, project, parent_session_id, root_session_id, status, prompt_preview,
+                       started_at, COALESCE(finished_at, last_heartbeat_at, started_at) AS activity
+                FROM sessions
+                WHERE tool = 'orchestrate'
+                   OR (parent_session_id IS NOT NULL AND parent_session_id != '')
+                   OR (root_session_id IS NOT NULL AND root_session_id != '')
+                ORDER BY started_at DESC, rowid DESC
+                """
+            ).fetchall()
+            wq_rows = self._conn.execute(
+                """
+                SELECT wave_id, project, parent_session_id, root_session_id, status, updated_at, started_at
+                FROM wave_queues
+                WHERE (parent_session_id IS NOT NULL AND parent_session_id != '')
+                   OR (root_session_id IS NOT NULL AND root_session_id != '')
+                ORDER BY started_at DESC, rowid DESC
+                """
+            ).fetchall()
+
+        parents: dict[str, dict[str, Any]] = {}
+        orch_ids = {str(r["session_id"]) for r in rows if str(r["tool"] or "") == "orchestrate"}
+
+        def _ensure_parent(pid: str, proj: str, tool_hint: str, activity: str) -> dict[str, Any]:
+            entry = parents.get(pid)
+            if entry is None:
+                short_id = f"{pid[:12]}..." if len(pid) > 16 else pid
+                entry = {
+                    "id": pid,
+                    "label": short_id,
+                    "project": proj,
+                    "tool": tool_hint,
+                    "parent_session_id": None,
+                    "root_session_id": None,
+                    "orchestrator_count": 0,
+                    "child_count": 0,
+                    "active_count": 0,
+                    "last_activity": activity,
+                }
+                parents[pid] = entry
+            else:
+                if not entry["project"] and proj:
+                    entry["project"] = proj
+                if activity and activity > entry["last_activity"]:
+                    entry["last_activity"] = activity
+            return entry
+
+        for row in rows:
+            sid = str(row["session_id"])
+            tool = str(row["tool"] or "")
+            proj = str(row["project"] or "")
+            status = str(row["status"] or "")
+            is_active = status in ("running", "orphaned_running", "stale")
+            act = str(row["activity"] or row["started_at"] or "")
+            p_id = str(row["parent_session_id"] or "").strip() or None
+            r_id = str(row["root_session_id"] or "").strip() or p_id
+            if tool == "orchestrate":
+                entry = _ensure_parent(sid, proj, "orchestrate", act)
+                preview = " ".join(str(row["prompt_preview"] or "").split())[:42]
+                entry["label"] = f"{preview} ({sid})" if preview else sid
+                entry["tool"] = "orchestrate"
+                entry["parent_session_id"] = p_id
+                entry["root_session_id"] = r_id
+                if is_active:
+                    entry["active_count"] += 1
+                if r_id and r_id not in orch_ids:
+                    root_entry = _ensure_parent(r_id, proj, "agy", act)
+                    root_entry["orchestrator_count"] += 1
+                    if is_active:
+                        root_entry["active_count"] += 1
+
+        for row in rows:
+            tool = str(row["tool"] or "")
+            if tool == "orchestrate":
+                continue
+            p_id = str(row["parent_session_id"] or "").strip()
+            r_id = str(row["root_session_id"] or "").strip() or p_id
+            proj = str(row["project"] or "")
+            status = str(row["status"] or "")
+            is_active = status in ("running", "orphaned_running", "stale")
+            act = str(row["activity"] or row["started_at"] or "")
+            if p_id:
+                p_entry = _ensure_parent(p_id, proj, "agy", act)
+                p_entry["child_count"] += 1
+                if is_active:
+                    p_entry["active_count"] += 1
+            if r_id and r_id != p_id and r_id not in orch_ids:
+                r_entry = _ensure_parent(r_id, proj, "agy", act)
+                r_entry["child_count"] += 1
+                if is_active:
+                    r_entry["active_count"] += 1
+
+        for wq in wq_rows:
+            proj = str(wq["project"] or "")
+            act = str(wq["updated_at"] or wq["started_at"] or "")
+            for wid_ref in (str(wq["parent_session_id"] or "").strip(), str(wq["root_session_id"] or "").strip()):
+                if wid_ref:
+                    _ensure_parent(wid_ref, proj, "agy", act)
+
+        return sorted(parents.values(), key=lambda x: (str(x["last_activity"]), str(x["id"])), reverse=True)
+
+    def upsert_wave_queue(
+        self,
+        wave_id: str,
+        *,
+        status: str,
+        payload: dict[str, Any],
+        started_at: str | None = None,
+        finished_at: str | None = None,
+        project: str | None = None,
+        parent_session_id: str | None = None,
+        root_session_id: str | None = None,
+    ) -> None:
+        wid = str(wave_id or "").strip()
+        if not wid:
+            return
+        now_iso = _utc_now_iso()
+        s_at = started_at or now_iso
+        payload_copy = json.loads(json.dumps(payload)) if isinstance(payload, dict) else {}
+        resolved_project = str(project if project is not None else (payload_copy.get("project") or "")).strip()
+        resolved_parent = (
+            parent_session_id
+            if parent_session_id is not None
+            else (payload_copy.get("parent_session_id") or parent_session_id_from_env())
+        )
+        raw_root = root_session_id if root_session_id is not None else payload_copy.get("root_session_id")
+        with self._lock:
+            resolved_root = self._resolve_root_session_id_locked(resolved_parent, raw_root)
+            self._conn.execute(
+                """
+                INSERT INTO wave_queues (
+                    wave_id, host_id, project, parent_session_id, root_session_id,
+                    status, started_at, updated_at, finished_at, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(wave_id) DO UPDATE SET
+                    host_id = excluded.host_id,
+                    project = CASE WHEN excluded.project != '' THEN excluded.project ELSE wave_queues.project END,
+                    parent_session_id = COALESCE(excluded.parent_session_id, wave_queues.parent_session_id),
+                    root_session_id = COALESCE(excluded.root_session_id, wave_queues.root_session_id),
+                    status = excluded.status,
+                    updated_at = excluded.updated_at,
+                    finished_at = COALESCE(excluded.finished_at, wave_queues.finished_at),
+                    payload_json = excluded.payload_json
+                """,
+                (
+                    wid,
+                    self.host_id,
+                    resolved_project,
+                    resolved_parent,
+                    resolved_root,
+                    str(status),
+                    s_at,
+                    now_iso,
+                    finished_at,
+                    json.dumps(payload_copy, separators=(",", ":")),
+                ),
+            )
+            self._prune_wave_queues_locked()
+            self._conn.commit()
+            if self._pusher is not None:
+                row = self._conn.execute("SELECT * FROM wave_queues WHERE wave_id = ?", (wid,)).fetchone()
+                if row is not None:
+                    self._pusher.enqueue_wave_queue(
+                        {
+                            "wave_id": row["wave_id"],
+                            "host_id": row["host_id"],
+                            "project": row["project"],
+                            "parent_session_id": row["parent_session_id"],
+                            "root_session_id": row["root_session_id"],
+                            "status": row["status"],
+                            "started_at": row["started_at"],
+                            "updated_at": row["updated_at"],
+                            "finished_at": row["finished_at"],
+                            "payload": payload_copy,
+                        }
+                    )
+
+    def _mark_stale_wave_queues_locked(self, stale_after_seconds: int) -> int:
+        threshold = max(10, int(stale_after_seconds))
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=threshold)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cur = self._conn.execute(
+            """
+            UPDATE wave_queues
+            SET status = 'stale'
+            WHERE status IN ('preflight', 'running')
+              AND COALESCE(updated_at, started_at) < ?
+            """,
+            (cutoff,),
+        )
+        if cur.rowcount:
+            self._conn.commit()
+        return int(cur.rowcount or 0)
+
+    def mark_stale_wave_queues(self, stale_after_seconds: int) -> int:
+        with self._lock:
+            return self._mark_stale_wave_queues_locked(stale_after_seconds)
+
+    def _wave_queue_row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            parsed = json.loads(row["payload_json"])
+        except json.JSONDecodeError:
+            parsed = {}
+        if not isinstance(parsed, dict):
+            parsed = {}
+        keys = row.keys()
+        proj = (row["project"] if "project" in keys else "") or parsed.get("project") or ""
+        parent_id = (
+            row["parent_session_id"] if "parent_session_id" in keys and row["parent_session_id"] else parsed.get("parent_session_id")
+        )
+        root_id = (
+            row["root_session_id"] if "root_session_id" in keys and row["root_session_id"] else parsed.get("root_session_id")
+        )
+        return {
+            **parsed,
+            "wave_id": row["wave_id"],
+            "host_id": row["host_id"] or self.host_id,
+            "project": proj,
+            "parent_session_id": parent_id,
+            "root_session_id": root_id,
+            "status": row["status"],
+            "started_at": row["started_at"],
+            "updated_at": row["updated_at"],
+            "finished_at": row["finished_at"],
+        }
+
+    def list_wave_queues(
+        self,
+        *,
+        recent_limit: int = 8,
+        host_id: str | None = None,
+        project: str | None = None,
+        parent_session_id: str | None = None,
+        stale_after_seconds: int | None = None,
+    ) -> list[dict[str, Any]]:
+        cap = max(1, min(int(recent_limit), 50))
+        with self._lock:
+            if stale_after_seconds is not None:
+                self._mark_stale_wave_queues_locked(stale_after_seconds)
+
+            extra_clauses: list[str] = []
+            extra_params: list[Any] = []
+            if host_id:
+                extra_clauses.append("host_id = ?")
+                extra_params.append(host_id)
+            if project:
+                extra_clauses.append("project = ?")
+                extra_params.append(project)
+            if parent_session_id:
+                extra_clauses.append("(parent_session_id = ? OR root_session_id = ?)")
+                extra_params.extend([parent_session_id, parent_session_id])
+
+            where_extra = (" AND " + " AND ".join(extra_clauses)) if extra_clauses else ""
+
+            active_rows = self._conn.execute(
+                f"""
+                SELECT * FROM wave_queues
+                WHERE status != 'finished'{where_extra}
+                ORDER BY started_at DESC, rowid DESC
+                """,
+                tuple(extra_params),
+            ).fetchall()
+            recent_rows = self._conn.execute(
+                f"""
+                SELECT * FROM wave_queues
+                WHERE status = 'finished'{where_extra}
+                ORDER BY COALESCE(finished_at, updated_at, started_at) DESC, rowid DESC
+                LIMIT ?
+                """,
+                (*extra_params, cap),
+            ).fetchall()
+            return [self._wave_queue_row_to_dict(r) for r in [*active_rows, *recent_rows]]
 
     def list_host_endpoints(self) -> dict[str, dict[str, Any]]:
         with self._lock:
@@ -1007,11 +1496,13 @@ class SessionStore:
         host_id = str(payload.get("host_id") or "").strip() or "unknown"
         now_iso = _utc_now_iso()
         raw_sessions = payload.get("sessions") or []
+        raw_wave_queues = payload.get("wave_queues") or []
         raw_events = payload.get("events") or []
         raw_heartbeats = payload.get("heartbeats") or []
         raw_endpoints = payload.get("endpoints")
 
         sessions_count = 0
+        wave_queues_count = 0
         events_count = 0
         endpoints_count = 0
         heartbeats_count = 0
@@ -1034,9 +1525,9 @@ class SessionStore:
                             role, mode, endpoint, model, backend, effort, cwd,
                             prompt_preview, status, phase, started_at, finished_at,
                             duration_s, exit_code, metrics_json, output_text, output_preview,
-                            host_id, wave_id, parent_session_id, last_heartbeat_at,
-                            event_bytes, events_truncated, active_slots
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            host_id, project, wave_id, parent_session_id, root_session_id, last_heartbeat_at,
+                            event_bytes, events_truncated, active_slots, max_steps, context_window
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(session_id) DO UPDATE SET
                             worker_pid = COALESCE(excluded.worker_pid, sessions.worker_pid),
                             status = excluded.status,
@@ -1048,12 +1539,16 @@ class SessionStore:
                             output_text = COALESCE(excluded.output_text, sessions.output_text),
                             output_preview = COALESCE(excluded.output_preview, sessions.output_preview),
                             host_id = excluded.host_id,
+                            project = CASE WHEN excluded.project != '' THEN excluded.project ELSE sessions.project END,
                             wave_id = COALESCE(excluded.wave_id, sessions.wave_id),
                             parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
+                            root_session_id = COALESCE(excluded.root_session_id, sessions.root_session_id),
                             last_heartbeat_at = COALESCE(excluded.last_heartbeat_at, sessions.last_heartbeat_at),
                             event_bytes = MAX(sessions.event_bytes, excluded.event_bytes),
                             events_truncated = MAX(sessions.events_truncated, excluded.events_truncated),
-                            active_slots = COALESCE(excluded.active_slots, sessions.active_slots)
+                            active_slots = COALESCE(excluded.active_slots, sessions.active_slots),
+                            max_steps = COALESCE(excluded.max_steps, sessions.max_steps),
+                            context_window = COALESCE(excluded.context_window, sessions.context_window)
                         """,
                         (
                             sid,
@@ -1079,12 +1574,16 @@ class SessionStore:
                             item.get("output_text"),
                             item.get("output_preview"),
                             str(item.get("host_id") or host_id),
+                            str(item.get("project") or "").strip() or derive_project_name(item.get("cwd")),
                             item.get("wave_id"),
                             item.get("parent_session_id"),
+                            self._resolve_root_session_id_locked(item.get("parent_session_id"), item.get("root_session_id")),
                             str(item.get("last_heartbeat_at") or now_iso),
                             int(item.get("event_bytes") or 0),
                             1 if item.get("events_truncated") else 0,
                             int(item["active_slots"]) if item.get("active_slots") is not None else None,
+                            int(item["max_steps"]) if item.get("max_steps") is not None else None,
+                            int(item["context_window"]) if item.get("context_window") is not None else None,
                         ),
                     )
                     sessions_count += 1
@@ -1151,11 +1650,71 @@ class SessionStore:
                     )
                     endpoints_count += 1
 
+            if isinstance(raw_wave_queues, list):
+                for wq in raw_wave_queues:
+                    if not isinstance(wq, dict):
+                        continue
+                    wid = str(wq.get("wave_id") or "").strip()
+                    if not wid:
+                        continue
+                    wq_payload = wq.get("payload")
+                    if isinstance(wq_payload, dict):
+                        wq_payload_json = json.dumps(wq_payload, separators=(",", ":"))
+                    elif isinstance(wq.get("payload_json"), str):
+                        wq_payload_json = str(wq["payload_json"])
+                    else:
+                        wq_payload = {}
+                        wq_payload_json = "{}"
+                    wq_proj = str(
+                        wq.get("project")
+                        or (wq_payload.get("project") if isinstance(wq_payload, dict) else "")
+                        or ""
+                    ).strip()
+                    wq_parent = wq.get("parent_session_id") or (
+                        wq_payload.get("parent_session_id") if isinstance(wq_payload, dict) else None
+                    )
+                    wq_root = self._resolve_root_session_id_locked(
+                        wq_parent,
+                        wq.get("root_session_id") or (wq_payload.get("root_session_id") if isinstance(wq_payload, dict) else None),
+                    )
+                    self._conn.execute(
+                        """
+                        INSERT INTO wave_queues (
+                            wave_id, host_id, project, parent_session_id, root_session_id,
+                            status, started_at, updated_at, finished_at, payload_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(wave_id) DO UPDATE SET
+                            host_id = excluded.host_id,
+                            project = CASE WHEN excluded.project != '' THEN excluded.project ELSE wave_queues.project END,
+                            parent_session_id = COALESCE(excluded.parent_session_id, wave_queues.parent_session_id),
+                            root_session_id = COALESCE(excluded.root_session_id, wave_queues.root_session_id),
+                            status = excluded.status,
+                            updated_at = excluded.updated_at,
+                            finished_at = COALESCE(excluded.finished_at, wave_queues.finished_at),
+                            payload_json = excluded.payload_json
+                        """,
+                        (
+                            wid,
+                            str(wq.get("host_id") or host_id),
+                            wq_proj,
+                            wq_parent,
+                            wq_root,
+                            str(wq.get("status") or "running"),
+                            str(wq.get("started_at") or now_iso),
+                            str(wq.get("updated_at") or now_iso),
+                            wq.get("finished_at"),
+                            wq_payload_json,
+                        ),
+                    )
+                    wave_queues_count += 1
+                self._prune_wave_queues_locked()
+
             self._prune_finished_locked()
             self._conn.commit()
 
         return {
             "sessions": sessions_count,
+            "wave_queues": wave_queues_count,
             "events": events_count,
             "heartbeats": heartbeats_count,
             "endpoints": endpoints_count,
@@ -1344,6 +1903,8 @@ class SessionStore:
         recent_limit: int = 15,
         *,
         host_id: str | None = None,
+        project: str | None = None,
+        parent_session_id: str | None = None,
         role: str | None = None,
         status: str | None = None,
         backend: str | None = None,
@@ -1360,6 +1921,12 @@ class SessionStore:
             if host_id:
                 extra_clauses.append("host_id = ?")
                 extra_params.append(host_id)
+            if project:
+                extra_clauses.append("project = ?")
+                extra_params.append(project)
+            if parent_session_id:
+                extra_clauses.append("(parent_session_id = ? OR session_id = ? OR root_session_id = ?)")
+                extra_params.extend([parent_session_id, parent_session_id, parent_session_id])
             if role:
                 extra_clauses.append("role = ?")
                 extra_params.append(role)
@@ -1411,7 +1978,7 @@ class SessionStore:
         contention_by_role: dict[str, float] | None = None,
         limit_per_role: int = 20,
     ) -> dict[str, dict[str, Any]]:
-        """Compute rolling 1-slot normalized EWMA duration and tok/s per role from completed runs."""
+        """Compute direct per-slot-count EWMA duration/tok_s and 1-slot summary per role."""
         alpha = 0.35
         cap = max(1, min(int(limit_per_role), 100))
         c_map = contention_by_role or {}
@@ -1446,53 +2013,131 @@ class SessionStore:
                     """
                 ).fetchall()
 
-        grouped: dict[str, list[sqlite3.Row]] = {}
+        grouped_by_slot: dict[str, dict[int, list[sqlite3.Row]]] = {}
+        grouped_all: dict[str, list[sqlite3.Row]] = {}
         for row in rows:
             r_name = str(row["role"])
-            bucket = grouped.setdefault(r_name, [])
-            if len(bucket) < cap:
-                bucket.append(row)
+            slots_k = max(1, int(row["active_slots"])) if row["active_slots"] is not None else 1
+            slot_bucket = grouped_by_slot.setdefault(r_name, {}).setdefault(slots_k, [])
+            if len(slot_bucket) < cap:
+                slot_bucket.append(row)
+            all_bucket = grouped_all.setdefault(r_name, [])
+            if len(all_bucket) < max(cap, 60):
+                all_bucket.append(row)
+
+        def _extract_gen_tok(raw_metrics: Any) -> int:
+            if not isinstance(raw_metrics, str) or not raw_metrics:
+                return 0
+            try:
+                m = json.loads(raw_metrics)
+            except json.JSONDecodeError:
+                return 0
+            if not isinstance(m, dict):
+                return 0
+            out_tok = m.get("output_tokens") if isinstance(m.get("output_tokens"), int) else 0
+            think_tok = m.get("reasoning_tokens") if isinstance(m.get("reasoning_tokens"), int) else 0
+            gen_tok = out_tok + think_tok
+            if gen_tok <= 0 and isinstance(m.get("total_tokens"), int) and m["total_tokens"] > 0:
+                gen_tok = m["total_tokens"]
+            return max(0, int(gen_tok))
 
         stats: dict[str, dict[str, Any]] = {}
         if role_names is not None:
             for r_name in role_names:
                 if r_name:
-                    stats[r_name] = {"samples": 0, "ewma_duration_s": None, "ewma_tok_s": None}
+                    stats[r_name] = {
+                        "samples": 0,
+                        "ewma_duration_s": None,
+                        "ewma_tok_s": None,
+                        "by_slots": {},
+                    }
 
-        for r_name, bucket in grouped.items():
+        for r_name, slot_map in grouped_by_slot.items():
             c_factor = max(0.0, float(c_map.get(r_name, 0.45)))
-            ewma_dur: float | None = None
-            ewma_tok_s: float | None = None
-            for row in reversed(bucket):
-                dur = float(row["duration_s"])
-                slots = max(1, int(row["active_slots"])) if row["active_slots"] is not None else 1
-                scale = 1.0 + c_factor * (slots - 1)
-                norm_dur = dur / scale
-                ewma_dur = norm_dur if ewma_dur is None else (alpha * norm_dur + (1.0 - alpha) * ewma_dur)
+            by_slots_out: dict[str, dict[str, Any]] = {}
+            total_samples = 0
 
-                raw_metrics = row["metrics_json"]
-                if isinstance(raw_metrics, str) and raw_metrics:
-                    try:
-                        m = json.loads(raw_metrics)
-                    except json.JSONDecodeError:
-                        m = None
-                    if isinstance(m, dict):
-                        out_tok = m.get("output_tokens") if isinstance(m.get("output_tokens"), int) else 0
-                        think_tok = m.get("reasoning_tokens") if isinstance(m.get("reasoning_tokens"), int) else 0
-                        gen_tok = out_tok + think_tok
-                        if gen_tok <= 0 and isinstance(m.get("total_tokens"), int) and m["total_tokens"] > 0:
-                            gen_tok = m["total_tokens"]
-                        if gen_tok > 0:
-                            norm_tok_s = (float(gen_tok) / dur) * scale
-                            ewma_tok_s = (
-                                norm_tok_s
-                                if ewma_tok_s is None
-                                else (alpha * norm_tok_s + (1.0 - alpha) * ewma_tok_s)
-                            )
+            for k in sorted(slot_map):
+                k_bucket = slot_map[k]
+                k_dur: float | None = None
+                k_tok: float | None = None
+                for row in reversed(k_bucket):
+                    dur = float(row["duration_s"])
+                    k_dur = dur if k_dur is None else (alpha * dur + (1.0 - alpha) * k_dur)
+                    gen_tok = _extract_gen_tok(row["metrics_json"])
+                    if gen_tok > 0:
+                        tok_rate = float(gen_tok) / dur
+                        k_tok = tok_rate if k_tok is None else (alpha * tok_rate + (1.0 - alpha) * k_tok)
+                total_samples += len(k_bucket)
+                by_slots_out[str(k)] = {
+                    "samples": len(k_bucket),
+                    "ewma_duration_s": round(k_dur, 2) if k_dur is not None else None,
+                    "ewma_tok_s": round(k_tok, 1) if k_tok is not None else None,
+                }
+
+            # Top-level 1-slot summary prefers direct k=1 observations; falls back to
+            # contention_factor normalization only when k=1 has never been observed directly.
+            if "1" in by_slots_out and by_slots_out["1"]["ewma_duration_s"] is not None:
+                top_dur = by_slots_out["1"]["ewma_duration_s"]
+                top_tok = by_slots_out["1"]["ewma_tok_s"]
+            else:
+                norm_dur_ewma: float | None = None
+                norm_tok_ewma: float | None = None
+                for row in reversed(grouped_all.get(r_name, [])):
+                    dur = float(row["duration_s"])
+                    slots = max(1, int(row["active_slots"])) if row["active_slots"] is not None else 1
+                    scale = 1.0 + c_factor * (slots - 1)
+                    norm_dur = dur / scale
+                    norm_dur_ewma = norm_dur if norm_dur_ewma is None else (alpha * norm_dur + (1.0 - alpha) * norm_dur_ewma)
+                    gen_tok = _extract_gen_tok(row["metrics_json"])
+                    if gen_tok > 0:
+                        norm_tok_s = (float(gen_tok) / dur) * scale
+                        norm_tok_ewma = (
+                            norm_tok_s
+                            if norm_tok_ewma is None
+                            else (alpha * norm_tok_s + (1.0 - alpha) * norm_tok_ewma)
+                        )
+                top_dur = round(norm_dur_ewma, 2) if norm_dur_ewma is not None else None
+                top_tok = round(norm_tok_ewma, 1) if norm_tok_ewma is not None else None
 
             stats[r_name] = {
-                "samples": len(bucket),
-                "ewma_duration_s": round(ewma_dur, 2) if ewma_dur is not None else None,
-                "ewma_tok_s": round(ewma_tok_s, 1) if ewma_tok_s is not None else None,
+                "samples": total_samples,
+                "ewma_duration_s": top_dur,
+                "ewma_tok_s": top_tok,
+                "by_slots": by_slots_out,
             }
         return stats
+
+    def get_observed_role_metadata(self) -> dict[str, dict[str, Any]]:
+        """Return latest observed role metadata and active slot counts from SQLite sessions."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT role, endpoint, model, mode, backend, effort, status, active_slots, started_at
+                FROM sessions
+                WHERE role IS NOT NULL AND role != ''
+                ORDER BY started_at DESC, rowid DESC
+                """
+            ).fetchall()
+
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            r_name = str(row["role"])
+            info = out.get(r_name)
+            if info is None:
+                info = {
+                    "role": r_name,
+                    "endpoint": str(row["endpoint"] or "unknown"),
+                    "model": str(row["model"] or "unknown"),
+                    "mode": str(row["mode"] or "edit"),
+                    "backend": str(row["backend"] or "opencode"),
+                    "effort": str(row["effort"] or "medium"),
+                    "active_slots": 0,
+                    "observed_max_slots": 1,
+                }
+                out[r_name] = info
+            if row["status"] in ("running", "orphaned_running"):
+                info["active_slots"] += 1
+            if row["active_slots"] is not None:
+                info["observed_max_slots"] = max(int(info["observed_max_slots"]), int(row["active_slots"]))
+        return out

@@ -372,6 +372,10 @@ class OrchestrateCliTests(unittest.TestCase):
                             "--max-steps",
                             "80",
                             "--no-wake",
+                            "--parent-session-id",
+                            "agy-conv-1",
+                            "--project",
+                            "demo-proj",
                             "Execute milestone",
                         ]
                     )
@@ -396,8 +400,47 @@ class OrchestrateCliTests(unittest.TestCase):
             extra_env = captured["extra_env"]
             assert isinstance(extra_env, dict)
             self.assertEqual(extra_env["LOCAL_AI_ORCHESTRATOR_DEPTH"], "1")
+            self.assertEqual(extra_env["LOCAL_AI_ROOT_SESSION_ID"], "agy-conv-1")
+            self.assertEqual(extra_env["LOCAL_AI_PROJECT"], "demo-proj")
             self.assertEqual(extra_env["LOCAL_AI_ALLOWED_ROLES"], "fast-primary,gpu-coder")
             self.assertEqual(json.loads(extra_env["LOCAL_AI_ROLE_CONCURRENCY_OVERRIDES"]), {"fast-primary": 5, "gpu-coder": 2})
+
+            # Verify orchestrator row recorded outer caller parent/root & child inherits root_session_id
+            verify_orch = sessions_mod.SessionStore(db_path)
+            try:
+                orch_sid = extra_env["LOCAL_AI_PARENT_SESSION_ID"]
+                orch_rec = verify_orch.get(orch_sid)
+                assert orch_rec is not None
+                self.assertEqual(orch_rec["parent_session_id"], "agy-conv-1")
+                self.assertEqual(orch_rec["root_session_id"], "agy-conv-1")
+                self.assertEqual(orch_rec["project"], "demo-proj")
+
+                with _EnvPatch(
+                    {
+                        "LOCAL_AI_PARENT_SESSION_ID": orch_sid,
+                        "LOCAL_AI_ROOT_SESSION_ID": extra_env["LOCAL_AI_ROOT_SESSION_ID"],
+                        "LOCAL_AI_PROJECT": extra_env["LOCAL_AI_PROJECT"],
+                    }
+                ):
+                    c_role2, c_ep2, _ = cfg_mod.load_config(cfg_path).get_role("gpu-coder")
+                    assert c_role2 and c_ep2
+                    leaf_sid, _ = verify_orch.register(
+                        tool="run_worker",
+                        role=c_role2,
+                        endpoint=c_ep2,
+                        backend="opencode",
+                        cwd=tmp,
+                        prompt="Leaf check",
+                        effort="medium",
+                    )
+                    verify_orch.finish(leaf_sid, ok=True, exit_code=0, duration_s=1.0, output="ok")
+                leaf_rec = verify_orch.get(leaf_sid)
+                assert leaf_rec is not None
+                self.assertEqual(leaf_rec["parent_session_id"], orch_sid)
+                self.assertEqual(leaf_rec["root_session_id"], "agy-conv-1")
+                self.assertEqual(leaf_rec["project"], "demo-proj")
+            finally:
+                verify_orch.close()
 
             oc_extra = captured["opencode_extra_config"]
             assert isinstance(oc_extra, dict)
@@ -490,6 +533,565 @@ class OrchestrateCliTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertIn(cfg_mod.__version__, proc.stdout + proc.stderr)
+
+
+class PlanExecuteModeTests(unittest.TestCase):
+    def test_resolve_plan_execute_plan_antithrash(self) -> None:
+        cfg = cfg_mod.parse_config_dict(_make_multi_host_raw(), Path("/tmp/cfg.json"))
+
+        # Cross-endpoint planner + executor succeeds.
+        plan, err = cfg_mod.resolve_plan_execute_plan(cfg, "fast-primary", "gpu-coder")
+        self.assertIsNone(err, msg=err)
+        assert plan is not None
+        self.assertFalse(plan["same_model"])
+
+        # Same endpoint + same model succeeds.
+        same_plan, same_err = cfg_mod.resolve_plan_execute_plan(cfg, "fast-primary", "single-primary")
+        self.assertIsNone(same_err, msg=same_err)
+        assert same_plan is not None
+        self.assertTrue(same_plan["same_model"])
+
+        # Same mutually_exclusive endpoint + different model blocked unless allow_model_thrash=True.
+        bad, bad_err = cfg_mod.resolve_plan_execute_plan(cfg, "fast-primary", "other-primary")
+        self.assertIsNone(bad)
+        assert bad_err is not None
+        self.assertIn("mutually_exclusive", bad_err)
+
+        ok, ok_err = cfg_mod.resolve_plan_execute_plan(
+            cfg,
+            "fast-primary",
+            "other-primary",
+            allow_model_thrash=True,
+        )
+        self.assertIsNone(ok_err, msg=ok_err)
+        assert ok is not None
+
+    def test_extract_opencode_session_id_and_multi_provider_overlay(self) -> None:
+        self.assertEqual(
+            runner_mod.extract_opencode_session_id('noise\n{"type":"step_start","sessionID":"ses_abc123"}\n'),
+            "ses_abc123",
+        )
+        self.assertEqual(
+            runner_mod.extract_opencode_session_id('{"type":"text","part":{"sessionID":"ses_part"}}\n'),
+            "ses_part",
+        )
+        self.assertEqual(
+            runner_mod.extract_opencode_session_id('{"session_id":"ses_snake"}\n'),
+            "ses_snake",
+        )
+        self.assertIsNone(runner_mod.extract_opencode_session_id("plain text only"))
+
+        cfg = cfg_mod.parse_config_dict(_make_multi_host_raw(), Path("/tmp/cfg.json"))
+        p_role, p_ep, _ = cfg.get_role("fast-primary")
+        e_role, e_ep, _ = cfg.get_role("gpu-coder")
+        assert p_role and p_ep and e_role and e_ep
+        overlay = runner_mod.build_opencode_multi_provider_overlay(
+            [(p_role, p_ep, "medium"), (e_role, e_ep, "high")]
+        )
+        self.assertIn("primary", overlay["provider"])
+        self.assertIn("gpu-box", overlay["provider"])
+        self.assertIn("fast-model", overlay["provider"]["primary"]["models"])
+        self.assertIn("coder-model", overlay["provider"]["gpu-box"]["models"])
+
+    def test_plan_execute_multi_handoff_and_auto_review(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "pe.db"
+            cfg_path = tmp_path / "config.json"
+            cfg_path.write_text(json.dumps(_make_multi_host_raw(db_path)), encoding="utf-8")
+            fake_plugin = tmp_path / "orchestrator.js"
+            fake_plugin.write_text("// mock plugin\n", encoding="utf-8")
+
+            calls: list[dict[str, object]] = []
+            orig_prewarm = orch_mod.prewarm_model
+            orig_run = orch_mod.run_worker_backend
+
+            def _fake_prewarm(_ep: object, _model: str, _timeout: int) -> tuple[bool, str]:
+                return True, "ok"
+
+            def _fake_run(**kwargs: object) -> dict[str, object]:
+                calls.append(dict(kwargs))
+                env = kwargs["extra_env"]
+                assert isinstance(env, dict)
+                handoff_file = Path(env["OPENCODE_ORCHESTRATOR_HANDOFF_FILE"])
+                turn = len(calls)
+                if turn == 1:
+                    handoff_file.write_text(
+                        json.dumps({"action": "execute", "plan": "1. Edit a.py\n2. Run tests"}),
+                        encoding="utf-8",
+                    )
+                    return {
+                        "ok": True,
+                        "exit_code": 0,
+                        "duration_s": 1.2,
+                        "opencode_session_id": "ses_shared_1",
+                        "metrics": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120, "turns": 2},
+                        "output": "Plan created.",
+                    }
+                if turn == 2:
+                    # Executor ends without writing handoff -> triggers auto-review back to planner.
+                    return {
+                        "ok": True,
+                        "exit_code": 0,
+                        "duration_s": 2.3,
+                        "opencode_session_id": "ses_shared_1",
+                        "metrics": {"input_tokens": 200, "output_tokens": 50, "total_tokens": 250, "turns": 3},
+                        "output": "Edits done.",
+                    }
+                return {
+                    "ok": True,
+                    "exit_code": 0,
+                    "duration_s": 0.9,
+                    "opencode_session_id": "ses_shared_1",
+                    "metrics": {"input_tokens": 80, "output_tokens": 15, "total_tokens": 95, "turns": 1},
+                    "output": "Verified and complete.",
+                }
+
+            orch_mod.prewarm_model = _fake_prewarm  # type: ignore[assignment]
+            orch_mod.run_worker_backend = _fake_run  # type: ignore[assignment]
+            try:
+                with _EnvPatch({"LOCAL_AI_ORCHESTRATOR_DEPTH": None}):
+                    rc = orch_mod.main(
+                        [
+                            "--config",
+                            str(cfg_path),
+                            "--mode",
+                            "plan-execute",
+                            "--orchestrator",
+                            "fast-primary",
+                            "--executor",
+                            "gpu-coder",
+                            "--plugin-path",
+                            str(fake_plugin),
+                            "--dir",
+                            tmp,
+                            "--no-wake",
+                            "Implement feature",
+                        ]
+                    )
+            finally:
+                orch_mod.prewarm_model = orig_prewarm
+                orch_mod.run_worker_backend = orig_run
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(calls), 3)
+            # First call discovers session; subsequent calls reuse it.
+            self.assertIsNone(calls[0]["session_id"])
+            self.assertEqual(calls[1]["session_id"], "ses_shared_1")
+            self.assertEqual(calls[2]["session_id"], "ses_shared_1")
+            # Zero leaf subagents: no MCP server injected; external plugin injected.
+            extra_cfg = calls[0]["opencode_extra_config"]
+            assert isinstance(extra_cfg, dict)
+            self.assertNotIn("mcp", extra_cfg)
+            self.assertEqual(extra_cfg["plugin"], [f"file://{fake_plugin.resolve()}"])
+            # Phases alternate plan -> execute -> plan.
+            self.assertEqual(calls[0]["role"].opencode_agent, "plan")  # type: ignore[union-attr]
+            self.assertEqual(calls[1]["role"].opencode_agent, "build")  # type: ignore[union-attr]
+            self.assertEqual(calls[2]["role"].opencode_agent, "plan")  # type: ignore[union-attr]
+            self.assertIn(orch_mod.HANDOFF_EXECUTE_SENTINEL, str(calls[1]["prompt"]))
+            self.assertIn(orch_mod.HANDOFF_PLAN_SENTINEL, str(calls[2]["prompt"]))
+
+            check_store = sessions_mod.SessionStore(db_path)
+            try:
+                snap = check_store.snapshot()
+                row = next(r for r in snap["recent"] if r["tool"] == "orchestrate")
+                self.assertEqual(row["status"], "completed")
+                full = check_store.get(row["session_id"])
+                assert full is not None
+                self.assertIn("Plan-Execute Telemetry", full["output_text"])
+                self.assertIn("ses_shared_1", full["output_text"])
+                self.assertIn("Handoffs: 2/16", full["output_text"])
+                self.assertIn("total=215", full["output_text"])
+                self.assertIn("total=465", full["output_text"])
+            finally:
+                check_store.close()
+
+    def test_plan_execute_max_handoffs_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "pe_cap.db"
+            cfg_path = tmp_path / "config.json"
+            cfg_path.write_text(json.dumps(_make_multi_host_raw(db_path)), encoding="utf-8")
+            fake_plugin = tmp_path / "orchestrator.js"
+            fake_plugin.write_text("// mock plugin\n", encoding="utf-8")
+
+            calls = 0
+            orig_prewarm = orch_mod.prewarm_model
+            orig_run = orch_mod.run_worker_backend
+
+            def _fake_prewarm(_ep: object, _model: str, _timeout: int) -> tuple[bool, str]:
+                return True, "ok"
+
+            def _always_handoff(**kwargs: object) -> dict[str, object]:
+                nonlocal calls
+                calls += 1
+                env = kwargs["extra_env"]
+                assert isinstance(env, dict)
+                handoff_file = Path(env["OPENCODE_ORCHESTRATOR_HANDOFF_FILE"])
+                next_action = "execute" if env["OPENCODE_ORCHESTRATOR_PHASE"] == "plan" else "plan"
+                handoff_file.write_text(
+                    json.dumps({"action": next_action, "plan": "loop", "reason": "loop"}),
+                    encoding="utf-8",
+                )
+                return {
+                    "ok": True,
+                    "exit_code": 0,
+                    "duration_s": 0.1,
+                    "opencode_session_id": "ses_cap",
+                    "metrics": {"total_tokens": 10, "turns": 1},
+                    "output": f"turn {calls}",
+                }
+
+            orch_mod.prewarm_model = _fake_prewarm  # type: ignore[assignment]
+            orch_mod.run_worker_backend = _always_handoff  # type: ignore[assignment]
+            try:
+                with _EnvPatch({"LOCAL_AI_ORCHESTRATOR_DEPTH": None}):
+                    rc = orch_mod.main(
+                        [
+                            "--config",
+                            str(cfg_path),
+                            "--mode",
+                            "plan-execute",
+                            "--orchestrator",
+                            "fast-primary",
+                            "--executor",
+                            "gpu-coder",
+                            "--max-handoffs",
+                            "2",
+                            "--plugin-path",
+                            str(fake_plugin),
+                            "--dir",
+                            tmp,
+                            "--no-wake",
+                            "Loop test",
+                        ]
+                    )
+            finally:
+                orch_mod.prewarm_model = orig_prewarm
+                orch_mod.run_worker_backend = orig_run
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, 3)
+
+
+class MaxStepsEnforcementTests(unittest.TestCase):
+    def test_runner_hard_max_steps_enforces_opencode_and_pi_and_allows_exact_finish(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. OpenCode runaway stream (6 turns) halted at <= 3 when max_steps=3
+            oc_runaway = tmp_path / "oc_runaway.py"
+            oc_runaway.write_text(
+                "\n".join(
+                    [
+                        "import json, sys, time",
+                        "for i in range(1, 7):",
+                        "    print(json.dumps({'type': 'step_start', 'part': {'step': i}}), flush=True)",
+                        "    time.sleep(0.05)",
+                        "    print(json.dumps({'type': 'tool_use', 'part': {'tool': 'read', 'callID': f'c{i}', 'state': {'status': 'completed', 'input': {'path': 'a.py'}, 'output': 'ok'}}}), flush=True)",
+                        "    print(json.dumps({'type': 'step_finish', 'part': {'tokens': {'input': 10, 'output': 5, 'total': 15}}}), flush=True)",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            seen_oc: list[tuple[str, dict[str, object]]] = []
+            res_oc = runner_mod._run_managed_subprocess(
+                runner_name="opencode",
+                cmd=[sys.executable, str(oc_runaway)],
+                cwd=tmp_path,
+                env=runner_mod._clean_subprocess_env(),
+                timeout_seconds=10,
+                max_output_chars=8000,
+                parser=runner_mod._parse_opencode_jsonl,
+                role_name="orch",
+                on_event=lambda et, pl: seen_oc.append((et, pl)),
+                line_observer_factory=lambda on_step: runner_mod._OpencodeStreamObserver(
+                    lambda et, pl: seen_oc.append((et, pl)),
+                    on_step_progress=on_step,
+                ),
+                max_steps=3,
+                step_limit_grace_seconds=0.3,
+            )
+            self.assertFalse(res_oc["ok"])
+            self.assertEqual(res_oc["exit_code"], 125)
+            self.assertTrue(res_oc.get("step_limit_reached"))
+            self.assertIn("max_steps limit (3)", str(res_oc["output"]))
+            self.assertIsNotNone(res_oc["metrics"]["turns"])
+            self.assertLessEqual(int(res_oc["metrics"]["turns"] or 0), 3)
+
+            # 2. OpenCode cleanly completing on exact turn 3 when max_steps=3 succeeds within grace window
+            oc_exact = tmp_path / "oc_exact.py"
+            oc_exact.write_text(
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "for i in range(1, 4):",
+                        "    print(json.dumps({'type': 'step_start', 'part': {'step': i}}), flush=True)",
+                        "    print(json.dumps({'type': 'step_finish', 'part': {'tokens': {'input': 10, 'output': 5, 'total': 15}}}), flush=True)",
+                        "print(json.dumps({'type': 'text', 'part': {'text': 'Finished on budget'}}), flush=True)",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            res_exact = runner_mod._run_managed_subprocess(
+                runner_name="opencode",
+                cmd=[sys.executable, str(oc_exact)],
+                cwd=tmp_path,
+                env=runner_mod._clean_subprocess_env(),
+                timeout_seconds=10,
+                max_output_chars=8000,
+                parser=runner_mod._parse_opencode_jsonl,
+                role_name="orch",
+                line_observer_factory=lambda on_step: runner_mod._OpencodeStreamObserver(
+                    None, on_step_progress=on_step
+                ),
+                max_steps=3,
+                step_limit_grace_seconds=1.0,
+            )
+            self.assertTrue(res_exact["ok"])
+            self.assertEqual(res_exact["exit_code"], 0)
+            self.assertFalse(res_exact.get("step_limit_reached", False))
+            self.assertEqual(res_exact["metrics"]["turns"], 3)
+            self.assertEqual(res_exact["output"], "Finished on budget")
+
+            # 3. Pi runaway stream (5 turns) halted at <= 2 when max_steps=2
+            pi_runaway = tmp_path / "pi_runaway.py"
+            pi_runaway.write_text(
+                "\n".join(
+                    [
+                        "import json, sys, time",
+                        "for i in range(1, 6):",
+                        "    print(json.dumps({'type': 'turn_start'}), flush=True)",
+                        "    print(json.dumps({'type': 'message_start', 'message': {'role': 'assistant'}}), flush=True)",
+                        "    time.sleep(0.05)",
+                        "    print(json.dumps({'type': 'tool_execution_start', 'toolCallId': f'p{i}', 'toolName': 'bash', 'args': {'command': 'ls'}}), flush=True)",
+                        "    print(json.dumps({'type': 'tool_execution_end', 'toolCallId': f'p{i}', 'toolName': 'bash', 'result': 'ok', 'isError': False}), flush=True)",
+                        "    print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'content': [{'type': 'toolCall', 'name': 'bash'}], 'usage': {'input': 10, 'output': 5, 'totalTokens': 15}}}), flush=True)",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            res_pi = runner_mod._run_managed_subprocess(
+                runner_name="pi",
+                cmd=[sys.executable, str(pi_runaway)],
+                cwd=tmp_path,
+                env=runner_mod._clean_subprocess_env(),
+                timeout_seconds=10,
+                max_output_chars=8000,
+                parser=runner_mod._parse_pi_jsonl,
+                role_name="pi-worker",
+                line_observer_factory=lambda on_step: runner_mod._PiStreamObserver(
+                    None, on_step_progress=on_step
+                ),
+                max_steps=2,
+                step_limit_grace_seconds=0.3,
+            )
+            self.assertFalse(res_pi["ok"])
+            self.assertEqual(res_pi["exit_code"], 125)
+            self.assertTrue(res_pi.get("step_limit_reached"))
+            self.assertLessEqual(int(res_pi["metrics"]["turns"] or 0), 2)
+
+    def test_run_opencode_passes_standalone_and_injects_role_steps(self) -> None:
+        cfg = cfg_mod.parse_config_dict(_make_multi_host_raw(), Path("/tmp/cfg.json"))
+        role, ep, err = cfg.get_role("fast-primary")
+        self.assertIsNone(err)
+        assert role is not None and ep is not None
+
+        orig_which = runner_mod.shutil.which
+        orig_standalone_fn = runner_mod._opencode_supports_standalone
+        orig_standalone_cache = runner_mod._OPENCODE_STANDALONE_SUPPORTED
+        orig_run_sub = runner_mod._run_managed_subprocess
+        captured_calls: list[dict[str, object]] = []
+
+        def _fake_run_sub(**kwargs: object) -> dict[str, object]:
+            captured_calls.append(kwargs)
+            return {"ok": True, "exit_code": 0, "duration_s": 0.1, "metrics": runner_mod._empty_metrics(), "output": "ok"}
+
+        try:
+            runner_mod.shutil.which = lambda _name: "/usr/bin/opencode"  # type: ignore[assignment]
+            runner_mod._run_managed_subprocess = _fake_run_sub  # type: ignore[assignment]
+
+            runner_mod._opencode_supports_standalone = lambda: True  # type: ignore[assignment]
+            runner_mod.run_opencode(role, ep, "Test", Path("/tmp"), "medium", 60)
+
+            runner_mod._opencode_supports_standalone = lambda: False  # type: ignore[assignment]
+            runner_mod.run_opencode(
+                role,
+                ep,
+                "Test 2",
+                Path("/tmp"),
+                "medium",
+                60,
+                opencode_extra_config={"agent": {role.opencode_agent: {"steps": 142}}},
+            )
+        finally:
+            runner_mod.shutil.which = orig_which
+            runner_mod._opencode_supports_standalone = orig_standalone_fn
+            runner_mod._OPENCODE_STANDALONE_SUPPORTED = orig_standalone_cache
+            runner_mod._run_managed_subprocess = orig_run_sub
+
+        self.assertEqual(len(captured_calls), 2)
+        cmd1 = captured_calls[0]["cmd"]
+        env1 = captured_calls[0]["env"]
+        assert isinstance(cmd1, list) and isinstance(env1, dict)
+        self.assertIn("--standalone", cmd1)
+        self.assertEqual(captured_calls[0]["max_steps"], role.max_steps)
+        oc_cfg1 = json.loads(env1["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual(oc_cfg1["agent"][role.opencode_agent]["steps"], role.max_steps)
+
+        cmd2 = captured_calls[1]["cmd"]
+        env2 = captured_calls[1]["env"]
+        assert isinstance(cmd2, list) and isinstance(env2, dict)
+        self.assertNotIn("--standalone", cmd2)
+        oc_cfg2 = json.loads(env2["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual(oc_cfg2["agent"][role.opencode_agent]["steps"], 142)
+
+    def test_orchestrate_step_limit_partial_report_and_plan_execute_remaining_steps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "steps_orch.db"
+            cfg_path = tmp_path / "config.json"
+            cfg_path.write_text(json.dumps(_make_multi_host_raw(db_path)), encoding="utf-8")
+            fake_plugin = tmp_path / "orchestrator.js"
+            fake_plugin.write_text("// mock plugin\n", encoding="utf-8")
+
+            orig_prewarm = orch_mod.prewarm_model
+            orig_run = orch_mod.run_worker_backend
+
+            def _fake_prewarm(_ep: object, _model: str, _timeout: int) -> tuple[bool, str]:
+                return True, "ok"
+
+            def _fake_step_limit_run(**kwargs: object) -> dict[str, object]:
+                extra_env = kwargs["extra_env"]
+                assert isinstance(extra_env, dict)
+                parent_sid = extra_env["LOCAL_AI_PARENT_SESSION_ID"]
+                c_cfg = cfg_mod.load_config(cfg_path)
+                c_role, c_ep, _ = c_cfg.get_role("gpu-coder")
+                assert c_role and c_ep
+                s = sessions_mod.SessionStore(db_path)
+                try:
+                    cid, _ = s.register(
+                        tool="cli",
+                        role=c_role,
+                        endpoint=c_ep,
+                        backend="opencode",
+                        cwd=tmp,
+                        prompt="Running leaf child",
+                        effort="medium",
+                        parent_session_id=parent_sid,
+                        phase="running",
+                    )
+                    s.attach_process(cid, None, None)
+                finally:
+                    s.close()
+                return {
+                    "ok": False,
+                    "exit_code": 125,
+                    "step_limit_reached": True,
+                    "duration_s": 12.0,
+                    "metrics": {"turns": 15, "tool_calls": 18, "total_tokens": 500},
+                    "output": "Stopped after reaching max_steps limit (15).",
+                }
+
+            orch_mod.prewarm_model = _fake_prewarm  # type: ignore[assignment]
+            orch_mod.run_worker_backend = _fake_step_limit_run  # type: ignore[assignment]
+            try:
+                with _EnvPatch({"LOCAL_AI_ORCHESTRATOR_DEPTH": None}):
+                    rc = orch_mod.main(
+                        [
+                            "--config",
+                            str(cfg_path),
+                            "--orchestrator",
+                            "fast-primary",
+                            "--workers",
+                            "gpu-coder",
+                            "--dir",
+                            tmp,
+                            "--max-steps",
+                            "15",
+                            "--no-wake",
+                            "Run work",
+                        ]
+                    )
+            finally:
+                orch_mod.prewarm_model = orig_prewarm
+                orch_mod.run_worker_backend = orig_run
+
+            self.assertEqual(rc, 125)
+            check_store = sessions_mod.SessionStore(db_path)
+            try:
+                snap = check_store.snapshot()
+                orch_row = next(r for r in snap["recent"] if r["tool"] == "orchestrate")
+                self.assertEqual(orch_row["status"], "failed")
+                full = check_store.get(orch_row["session_id"])
+                assert full is not None
+                self.assertIn("reached max_steps limit (15)", str(full["output_text"]))
+                self.assertIn("Cascade-cancelled 1 active child session", str(full["output_text"]))
+            finally:
+                check_store.close()
+
+            # Plan-execute tracks cumulative turns across handoffs and decrements remaining budget
+            pe_calls: list[dict[str, object]] = []
+
+            def _pe_handoff_then_exhaust(**kwargs: object) -> dict[str, object]:
+                pe_calls.append(kwargs)
+                env = kwargs["extra_env"]
+                assert isinstance(env, dict)
+                hf = Path(env["OPENCODE_ORCHESTRATOR_HANDOFF_FILE"])
+                if len(pe_calls) == 1:
+                    hf.write_text(json.dumps({"action": "execute", "plan": "Step 1"}), encoding="utf-8")
+                    return {
+                        "ok": True,
+                        "exit_code": 0,
+                        "duration_s": 0.1,
+                        "opencode_session_id": "ses_budget",
+                        "metrics": {"turns": 3, "tool_calls": 2, "total_tokens": 100},
+                        "output": "planned",
+                    }
+                hf.write_text(json.dumps({"action": "plan", "reason": "done"}), encoding="utf-8")
+                return {
+                    "ok": True,
+                    "exit_code": 0,
+                    "duration_s": 0.1,
+                    "opencode_session_id": "ses_budget",
+                    "metrics": {"turns": 2, "tool_calls": 2, "total_tokens": 120},
+                    "output": "executed",
+                }
+
+            orch_mod.prewarm_model = _fake_prewarm  # type: ignore[assignment]
+            orch_mod.run_worker_backend = _pe_handoff_then_exhaust  # type: ignore[assignment]
+            try:
+                with _EnvPatch({"LOCAL_AI_ORCHESTRATOR_DEPTH": None}):
+                    rc_pe = orch_mod.main(
+                        [
+                            "--config",
+                            str(cfg_path),
+                            "--mode",
+                            "plan-execute",
+                            "--orchestrator",
+                            "fast-primary",
+                            "--executor",
+                            "gpu-coder",
+                            "--max-steps",
+                            "5",
+                            "--plugin-path",
+                            str(fake_plugin),
+                            "--dir",
+                            tmp,
+                            "--no-wake",
+                            "Budget test",
+                        ]
+                    )
+            finally:
+                orch_mod.prewarm_model = orig_prewarm
+                orch_mod.run_worker_backend = orig_run
+
+            self.assertEqual(rc_pe, 125)
+            self.assertEqual(len(pe_calls), 2)
+            self.assertEqual(pe_calls[0]["role"].max_steps, 5)  # type: ignore[union-attr]
+            self.assertEqual(pe_calls[1]["role"].max_steps, 2)  # type: ignore[union-attr]
+            self.assertEqual(pe_calls[0]["opencode_extra_config"]["agent"]["plan"]["steps"], 5)  # type: ignore[index]
+            self.assertEqual(pe_calls[1]["opencode_extra_config"]["agent"]["build"]["steps"], 2)  # type: ignore[index]
 
 
 if __name__ == "__main__":
