@@ -37,6 +37,10 @@ jobs:
       - name: CLI smoke checks
         run: |
           ./bin/local-ai-worker --version
+          ./bin/local-ai-wave --version
+          ./bin/local-ai-orchestrate --version
+          ./bin/local-ai-dashboard --version
+          ./bin/local-ai-benchmark --version
           ./bin/local-ai-worker --config examples/config.single-host.json --list-roles
           ./bin/local-ai-worker --config examples/config.dual-host-wol.json --list-roles
 
@@ -53,7 +57,7 @@ jobs:
       - name: Check shell script syntax
         run: |
           bash -n scripts/install.sh bin/agy-delegate
-          sh -n bin/local-ai-mcp bin/local-ai-wake bin/local-ai-worker bin/local-ai-sdk-install
+          sh -n bin/local-ai-mcp bin/local-ai-wake bin/local-ai-worker bin/local-ai-wave bin/local-ai-orchestrate bin/local-ai-dashboard bin/local-ai-benchmark bin/local-ai-sdk-install
 
       - name: Build release archives and verify checksums
         run: |
@@ -68,7 +72,7 @@ jobs:
           cp -a bin/* "${FULL_STAGE}/bin/"
           chmod 755 "${FULL_STAGE}/bin/"*
           cp -a src/*.py "${FULL_STAGE}/src/"
-          cp -a plugin.json rules skills prompts agents examples LICENSE README.md version.txt "${FULL_STAGE}/"
+          cp -a plugin.json rules skills prompts agents plugins examples LICENSE README.md version.txt "${FULL_STAGE}/"
           if [ -f CHANGELOG.md ]; then
             cp -a CHANGELOG.md "${FULL_STAGE}/"
           fi
@@ -95,16 +99,44 @@ jobs:
           mkdir -p "$HOME"
           "$tmp_root/local-ai-orchestrator-v0.0.0-ci/scripts/install.sh"
           "$LOCAL_AI_BIN_DIR/local-ai-worker" --version
+          "$LOCAL_AI_BIN_DIR/local-ai-wave" --version
+          "$LOCAL_AI_BIN_DIR/local-ai-orchestrate" --version
+          "$LOCAL_AI_BIN_DIR/local-ai-dashboard" --version
+          "$LOCAL_AI_BIN_DIR/local-ai-benchmark" --version
           "$LOCAL_AI_BIN_DIR/local-ai-worker" --list-roles
           jq empty "$GEMINI_CONFIG_DIR/mcp_config.json"
           jq empty "$GEMINI_CONFIG_DIR/import_manifest.json"
           test -f "$GEMINI_CONFIG_DIR/plugins/local-ai-orchestrator/plugin.json"
-          test -f "$GEMINI_CONFIG_DIR/plugins/local-ai-orchestrator/rules/AGENTS.md"
+          test ! -e "$GEMINI_CONFIG_DIR/plugins/local-ai-orchestrator/rules/AGENTS.md"
+          jq -e '.imports[] | select(.name == "local-ai-orchestrator") | .components == ["skills"]' "$GEMINI_CONFIG_DIR/import_manifest.json"
           test -f "$GEMINI_CONFIG_DIR/plugins/local-ai-orchestrator/skills/local-ai-orchestrator/SKILL.md"
           test -x "$LOCAL_AI_BIN_DIR/agy-delegate"
           test -f "$HOME/.agents/skills/agy-delegate/SKILL.md"
           test -f "$HOME/.pi/agent/prompts/agy.md"
           test -f "$XDG_CONFIG_HOME/opencode/commands/agy.md"
+          test -f "$XDG_CONFIG_HOME/opencode/plugins/orchestrator.js"
+          jq empty "$XDG_CONFIG_HOME/opencode/orchestrator.json"
+          LOCAL_AI_INSTALL_GLOBAL_RULES=1 "$tmp_root/local-ai-orchestrator-v0.0.0-ci/scripts/install.sh" \
+            --planner "primary/planner-model#medium" \
+            --executor "gpu-box/coder-model#high" \
+            --max-executor-steps 20
+          test -f "$GEMINI_CONFIG_DIR/plugins/local-ai-orchestrator/rules/AGENTS.md"
+          jq -e '.imports[] | select(.name == "local-ai-orchestrator") | .components == ["rules", "skills"]' "$GEMINI_CONFIG_DIR/import_manifest.json"
+          jq -e '.planner == "primary/planner-model#medium" and .executor == "gpu-box/coder-model#high" and .maxExecutorSteps == 20' \
+            "$XDG_CONFIG_HOME/opencode/orchestrator.json"
+
+  node-plugin-test:
+    name: OpenCode Plugin Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run OpenCode orchestrator plugin tests
+        run: node --test plugins/opencode-orchestrator/orchestrator.test.mjs
 
   validate-manifests:
     name: Validate JSON Manifests & Version Sync

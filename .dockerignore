@@ -1,0 +1,9 @@
+.git
+.github
+dist
+dist-ci
+tests
+__pycache__
+*.pyc
+*.pyo
+.DS_Store

@@ -101,6 +101,11 @@ let
         default = false;
         description = "Whether switching models on this endpoint evicts the currently resident model.";
       };
+      contention_factor = lib.mkOption {
+        type = lib.types.float;
+        default = 0.45;
+        description = "Per-additional-slot slowdown factor (1 + c*(k-1)) used by the EFT work-stealing scheduler.";
+      };
       description = lib.mkOption {
         type = lib.types.str;
         default = "";
@@ -174,6 +179,7 @@ let
             "low"
             "medium"
             "high"
+            "xhigh"
           ];
           default = "medium";
           description = "Default reasoning effort level for this role.";
@@ -193,6 +199,11 @@ let
           default = null;
           description = "Optional custom system instructions override for Pi/SDK backends.";
         };
+        timeout_seconds = lib.mkOption {
+          type = lib.types.nullOr lib.types.int;
+          default = null;
+          description = "Optional per-role default execution timeout in seconds (falls back to defaultTimeoutSeconds).";
+        };
       };
     }
   );
@@ -208,6 +219,7 @@ let
         api_key
         api_key_env
         mutually_exclusive_models
+        contention_factor
         description
         ;
       prewarm_path =
@@ -238,12 +250,31 @@ let
         opencode_agent
         description
         system_instructions
+        timeout_seconds
         ;
     };
 
-  configData = {
+  configData = stripNulls {
     default_backend = cfg.defaultBackend;
     max_output_chars = cfg.maxOutputChars;
+    default_timeout_seconds = cfg.defaultTimeoutSeconds;
+    max_timeout_seconds = cfg.maxTimeoutSeconds;
+    prewarm_timeout_seconds = cfg.prewarmTimeoutSeconds;
+    provider_timeout_seconds = cfg.providerTimeoutSeconds;
+    state_db = cfg.stateDbPath;
+    dashboard = stripNulls {
+      host_id = cfg.dashboard.hostId;
+      push_url = cfg.dashboard.pushUrl;
+      token_env = cfg.dashboard.tokenEnv;
+      token_file = cfg.dashboard.tokenFile;
+      metadata_only = cfg.dashboard.metadataOnly;
+      push_interval_ms = cfg.dashboard.pushIntervalMs;
+      heartbeat_seconds = cfg.dashboard.heartbeatSeconds;
+      max_session_event_bytes = cfg.dashboard.maxSessionEventBytes;
+      max_finished_rows = cfg.dashboard.maxFinishedRows;
+      listen_host = cfg.dashboard.listenHost;
+      listen_port = cfg.dashboard.listenPort;
+    };
     endpoints = lib.mapAttrs (_: normalizeEndpoint) cfg.endpoints;
     roles = lib.mapAttrs (_: normalizeRole) cfg.roles;
   };
@@ -292,7 +323,7 @@ let
     options = {
       baseURL = p.baseUrl;
       apiKey = p.apiKey;
-      timeout = 1800000;
+      timeout = cfg.providerTimeoutSeconds * 1000;
     };
     models = lib.mapAttrs (
       _: m:
@@ -300,9 +331,6 @@ let
         inherit (m) name reasoning;
         tool_call = true;
         temperature = false;
-        interleaved = {
-          field = "reasoning_content";
-        };
         modalities = {
           input = [ "text" ];
           output = [ "text" ];
@@ -313,10 +341,14 @@ let
         };
       }
       // lib.optionalAttrs m.reasoning {
+        interleaved = {
+          field = "reasoning_content";
+        };
         variants = {
           low.reasoningEffort = "low";
           medium.reasoningEffort = "medium";
           high.reasoningEffort = "high";
+          xhigh.reasoningEffort = "xhigh";
         };
       }
     ) p.models;
@@ -344,9 +376,56 @@ let
     builtins.toJSON piProviders
   );
 
+  resolveRoleModelSpec =
+    roleName:
+    let
+      role = cfg.roles.${roleName};
+      provName = if role.provider != null then role.provider else role.endpoint;
+    in
+    "${provName}/${role.model}#${role.default_effort}";
+
+  effectiveOrchestratorPlanner =
+    if cfg.opencodeOrchestrator.planner != null then
+      cfg.opencodeOrchestrator.planner
+    else if cfg.opencodeOrchestrator.plannerRole != null && builtins.hasAttr cfg.opencodeOrchestrator.plannerRole cfg.roles then
+      resolveRoleModelSpec cfg.opencodeOrchestrator.plannerRole
+    else
+      null;
+
+  effectiveOrchestratorExecutor =
+    if cfg.opencodeOrchestrator.executor != null then
+      cfg.opencodeOrchestrator.executor
+    else if cfg.opencodeOrchestrator.executorRole != null && builtins.hasAttr cfg.opencodeOrchestrator.executorRole cfg.roles then
+      resolveRoleModelSpec cfg.opencodeOrchestrator.executorRole
+    else
+      null;
+
+  opencodeOrchestratorDefaultsJson = builtins.toJSON (
+    stripNulls {
+      defaultEnabled = cfg.opencodeOrchestrator.defaultEnabled;
+      planner = effectiveOrchestratorPlanner;
+      executor = effectiveOrchestratorExecutor;
+      plannerAgent = cfg.opencodeOrchestrator.plannerAgent;
+      executorAgent = cfg.opencodeOrchestrator.executorAgent;
+      autoReview = cfg.opencodeOrchestrator.autoReview;
+      maxHandoffs = cfg.opencodeOrchestrator.maxHandoffs;
+      maxExecutorSteps = cfg.opencodeOrchestrator.maxExecutorSteps;
+    }
+  );
+
   builtPackages = mkPackages pkgs {
     inherit (cfg) pythonPackage extraRuntimePackages agyPackage;
   };
+
+  effectiveMcpClientTimeout =
+    if cfg.mcpClientTimeoutSeconds != null then
+      cfg.mcpClientTimeoutSeconds
+    else
+      cfg.maxTimeoutSeconds + 60;
+
+  pluginComponentsJson = builtins.toJSON (
+    lib.optionals cfg.installGlobalRules [ "rules" ] ++ [ "skills" ]
+  );
 in
 {
   options.programs.local-ai-orchestrator = {
@@ -366,6 +445,42 @@ in
       type = lib.types.int;
       default = 12000;
       description = "Maximum sanitized output characters returned per MCP tool response.";
+    };
+
+    defaultTimeoutSeconds = lib.mkOption {
+      type = lib.types.int;
+      default = 1800;
+      description = "Default execution timeout in seconds for MCP/CLI worker runs.";
+    };
+
+    maxTimeoutSeconds = lib.mkOption {
+      type = lib.types.int;
+      default = 3600;
+      description = "Maximum allowed execution timeout in seconds for MCP/CLI worker runs.";
+    };
+
+    prewarmTimeoutSeconds = lib.mkOption {
+      type = lib.types.int;
+      default = 600;
+      description = "Maximum seconds to wait for a llama-swap model pre-warm request.";
+    };
+
+    providerTimeoutSeconds = lib.mkOption {
+      type = lib.types.int;
+      default = 3600;
+      description = "Per-request HTTP timeout in seconds configured on generated OpenCode providers.";
+    };
+
+    mcpClientTimeoutSeconds = lib.mkOption {
+      type = lib.types.nullOr lib.types.int;
+      default = null;
+      description = "Client-side MCP tool-call timeout (timeoutSeconds) written to ~/.gemini/config/mcp_config.json (defaults to maxTimeoutSeconds + 60; set to -1 to disable client timeout).";
+    };
+
+    stateDbPath = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional path to the durable SQLite session state DB (defaults to ~/.local/state/local-ai-orchestrator/sessions.db).";
     };
 
     pythonPackage = lib.mkOption {
@@ -395,25 +510,173 @@ in
     installCliPackages = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Install local-ai-mcp, local-ai-wake, local-ai-worker, local-ai-sdk-install, and (if enabled) agy-delegate into home.packages.";
+      description = "Install local-ai-mcp, local-ai-wake, local-ai-worker, local-ai-wave, local-ai-orchestrate, local-ai-dashboard, local-ai-benchmark, local-ai-sdk-install, and (if enabled) agy-delegate into home.packages.";
+    };
+
+    dashboard = {
+      hostId = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Explicit host identifier reported to the central dashboard hub (defaults to system hostname).";
+      };
+      pushUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional base URL of a central local-ai-dashboard hub to push session telemetry to.";
+      };
+      tokenEnv = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = "LOCAL_AI_DASHBOARD_TOKEN";
+        description = "Environment variable name holding the bearer token for pushing telemetry to the hub.";
+      };
+      tokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Path to a mode-0600 env or secret file holding the hub ingest bearer token.";
+      };
+      metadataOnly = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "When true, push only session status/metrics to the hub and omit prompts and live transcript text.";
+      };
+      pushIntervalMs = lib.mkOption {
+        type = lib.types.int;
+        default = 250;
+        description = "Batch interval in milliseconds for outbound hub telemetry pushes.";
+      };
+      heartbeatSeconds = lib.mkOption {
+        type = lib.types.int;
+        default = 15;
+        description = "Heartbeat interval in seconds for active sessions pushed to the hub.";
+      };
+      maxSessionEventBytes = lib.mkOption {
+        type = lib.types.int;
+        default = 8388608;
+        description = "Maximum live transcript event bytes retained per session in SQLite.";
+      };
+      maxFinishedRows = lib.mkOption {
+        type = lib.types.int;
+        default = 100;
+        description = "Maximum finished sessions retained in the local SQLite store.";
+      };
+      listenHost = lib.mkOption {
+        type = lib.types.str;
+        default = "127.0.0.1";
+        description = "Default bind address for local-ai-dashboard in local mode.";
+      };
+      listenPort = lib.mkOption {
+        type = lib.types.int;
+        default = 8420;
+        description = "Default listen port for local-ai-dashboard.";
+      };
+      localService = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Run a systemd user service for the local workstation dashboard (Linux only).";
+        };
+        host = lib.mkOption {
+          type = lib.types.str;
+          default = "127.0.0.1";
+          description = "Bind address for the local-ai-dashboard systemd user service.";
+        };
+        port = lib.mkOption {
+          type = lib.types.int;
+          default = 8420;
+          description = "Listen port for the local-ai-dashboard systemd user service.";
+        };
+      };
     };
 
     configureAgy = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Install the agy plugin, skills, and merge local-ai-workers into ~/.gemini/config/mcp_config.json and import_manifest.json.";
+      description = "Install the agy plugin, skills, and merge local-ai-workers into ~/.gemini/config/mcp_config.json and import_manifest.json (global rules/AGENTS.md installation is separately controlled by installGlobalRules).";
+    };
+
+    installGlobalRules = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Install rules/AGENTS.md globally into ~/.gemini/config/plugins/local-ai-orchestrator/rules/AGENTS.md and import the 'rules' plugin component. Keep false (default) so local-ai-workers is only used when a project's AGENTS.md/rules or the user explicitly requests it.";
     };
 
     configureOpencode = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Install generic OpenCode agents (local-scout, local-worker) and configure OpenCode providers.";
+      description = "Install generic OpenCode agents (local-scout, local-worker, local-orchestrator) and configure OpenCode providers.";
     };
 
     manageOpencodeJson = lib.mkOption {
       type = lib.types.bool;
       default = true;
       description = "Manage ~/.config/opencode/opencode.json with providers derived from endpoints/roles.";
+    };
+
+    opencodeOrchestrator = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Install the single-session Plan-Execute OpenCode orchestrator plugin (~/.config/opencode/plugins/orchestrator.js) when configureOpencode is enabled.";
+      };
+      defaultEnabled = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Whether /orchestrate Plan-Execute mode starts enabled automatically for new interactive OpenCode sessions.";
+      };
+      planner = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Explicit Planner model spec (provider/model[#variant]) written to orchestrator.json; overrides plannerRole if set.";
+      };
+      executor = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Explicit Executor model spec (provider/model[#variant]) written to orchestrator.json; overrides executorRole if set.";
+      };
+      plannerRole = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Configured role name in programs.local-ai-orchestrator.roles to resolve as the Planner model spec.";
+      };
+      executorRole = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Configured role name in programs.local-ai-orchestrator.roles to resolve as the Executor model spec.";
+      };
+      plannerAgent = lib.mkOption {
+        type = lib.types.str;
+        default = "plan";
+        description = "OpenCode agent name used during the Planner phase.";
+      };
+      executorAgent = lib.mkOption {
+        type = lib.types.str;
+        default = "build";
+        description = "OpenCode agent name used during the Executor phase.";
+      };
+      autoReview = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Automatically return control to the Planner for review when an Executor turn ends without enter_plan_mode.";
+      };
+      maxHandoffs = lib.mkOption {
+        type = lib.types.int;
+        default = 0;
+        description = "Maximum Planner<->Executor handoffs per request (0 = unlimited).";
+      };
+      maxExecutorSteps = lib.mkOption {
+        type = lib.types.int;
+        default = 25;
+        description = "Scheduled Planner review checkpoint interval in Executor steps (0 disables).";
+      };
+      manageConfig = lib.mkOption {
+        type = lib.types.enum [
+          "seed"
+          "force"
+          "none"
+        ];
+        default = "seed";
+        description = "How to manage ~/.config/opencode/orchestrator.json: 'seed' writes defaults only when missing (keeping '/orchestrate ... --save' writable), 'force' keeps it declarative, 'none' skips writing it.";
+      };
     };
 
     configurePi = lib.mkOption {
@@ -438,6 +701,21 @@ in
   config = lib.mkIf cfg.enable (
     lib.mkMerge [
       {
+        assertions = [
+          {
+            assertion =
+              cfg.opencodeOrchestrator.plannerRole == null
+              || builtins.hasAttr cfg.opencodeOrchestrator.plannerRole cfg.roles;
+            message = "programs.local-ai-orchestrator.opencodeOrchestrator.plannerRole ('${toString cfg.opencodeOrchestrator.plannerRole}') must reference a defined key in programs.local-ai-orchestrator.roles.";
+          }
+          {
+            assertion =
+              cfg.opencodeOrchestrator.executorRole == null
+              || builtins.hasAttr cfg.opencodeOrchestrator.executorRole cfg.roles;
+            message = "programs.local-ai-orchestrator.opencodeOrchestrator.executorRole ('${toString cfg.opencodeOrchestrator.executorRole}') must reference a defined key in programs.local-ai-orchestrator.roles.";
+          }
+        ];
+
         xdg.configFile."local-ai-orchestrator/config.json".text = builtins.toJSON configData;
       }
 
@@ -446,8 +724,29 @@ in
           builtPackages.local-ai-mcp
           builtPackages.local-ai-wake
           builtPackages.local-ai-worker
+          builtPackages.local-ai-wave
+          builtPackages.local-ai-orchestrate
+          builtPackages.local-ai-dashboard
+          builtPackages.local-ai-benchmark
           builtPackages.local-ai-sdk-install
         ] ++ lib.optional cfg.configureAgyDelegate builtPackages.agy-delegate;
+      })
+
+      (lib.mkIf (cfg.dashboard.localService.enable && pkgs.stdenv.isLinux) {
+        systemd.user.services.local-ai-dashboard = {
+          Unit = {
+            Description = "Local AI Orchestrator Dashboard";
+            After = [ "network-online.target" ];
+          };
+          Service = {
+            ExecStart = "${builtPackages.local-ai-dashboard}/bin/local-ai-dashboard --mode local --host ${lib.escapeShellArg cfg.dashboard.localService.host} --port ${toString cfg.dashboard.localService.port}";
+            Restart = "on-failure";
+            RestartSec = 5;
+          };
+          Install = {
+            WantedBy = [ "default.target" ];
+          };
+        };
       })
 
       (lib.mkIf cfg.configureAgyDelegate {
@@ -466,6 +765,7 @@ in
       (lib.mkIf cfg.configureOpencode {
         xdg.configFile."opencode/agents/local-scout.md".source = "${repoRoot}/agents/opencode/local-scout.md";
         xdg.configFile."opencode/agents/local-worker.md".source = "${repoRoot}/agents/opencode/local-worker.md";
+        xdg.configFile."opencode/agents/local-orchestrator.md".source = "${repoRoot}/agents/opencode/local-orchestrator.md";
       })
 
       (lib.mkIf (cfg.configureOpencode && cfg.manageOpencodeJson && groupedProviders != { }) {
@@ -475,11 +775,57 @@ in
         };
       })
 
+      (lib.mkIf (cfg.configureOpencode && cfg.opencodeOrchestrator.enable) {
+        home.activation.localAiOrchestratorOpencodePlugin = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+          opencode_dir="''${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+          plugin_dir="$opencode_dir/plugins"
+          plugin_target="$plugin_dir/orchestrator.js"
+          plugin_src=${lib.escapeShellArg "${repoRoot}/plugins/opencode-orchestrator/orchestrator.js"}
+          cfg_target="$opencode_dir/orchestrator.json"
+          if [ -n "''${DRY_RUN:-}" ]; then
+            echo "Would install OpenCode orchestrator plugin to $plugin_target (manageConfig=${cfg.opencodeOrchestrator.manageConfig})"
+          else
+            (
+              ${pkgs.coreutils}/bin/mkdir -p "$plugin_dir"
+              if [ -L "$plugin_target" ] || [ ! -f "$plugin_target" ] || ! ${pkgs.diffutils}/bin/cmp -s "$plugin_src" "$plugin_target"; then
+                tmp=$(${pkgs.coreutils}/bin/mktemp "$plugin_target.XXXXXX")
+                trap '${pkgs.coreutils}/bin/rm -f "$tmp"' EXIT
+                ${pkgs.coreutils}/bin/cp "$plugin_src" "$tmp"
+                ${pkgs.coreutils}/bin/chmod 644 "$tmp"
+                ${pkgs.coreutils}/bin/mv "$tmp" "$plugin_target"
+              fi
+            )
+            ${lib.optionalString (cfg.opencodeOrchestrator.manageConfig == "seed") ''
+              if [ -L "$cfg_target" ] || [ ! -e "$cfg_target" ]; then
+                (
+                  ${pkgs.coreutils}/bin/mkdir -p "$opencode_dir"
+                  tmp=$(${pkgs.coreutils}/bin/mktemp "$cfg_target.XXXXXX")
+                  trap '${pkgs.coreutils}/bin/rm -f "$tmp"' EXIT
+                  printf '%s\n' ${lib.escapeShellArg opencodeOrchestratorDefaultsJson} > "$tmp"
+                  ${pkgs.coreutils}/bin/chmod 644 "$tmp"
+                  ${pkgs.coreutils}/bin/mv "$tmp" "$cfg_target"
+                )
+              fi
+            ''}
+            ${lib.optionalString (cfg.opencodeOrchestrator.manageConfig == "force") ''
+              (
+                ${pkgs.coreutils}/bin/mkdir -p "$opencode_dir"
+                tmp=$(${pkgs.coreutils}/bin/mktemp "$cfg_target.XXXXXX")
+                trap '${pkgs.coreutils}/bin/rm -f "$tmp"' EXIT
+                printf '%s\n' ${lib.escapeShellArg opencodeOrchestratorDefaultsJson} > "$tmp"
+                ${pkgs.coreutils}/bin/chmod 644 "$tmp"
+                if [ -L "$cfg_target" ] || [ ! -f "$cfg_target" ] || ! ${pkgs.diffutils}/bin/cmp -s "$tmp" "$cfg_target"; then
+                  ${pkgs.coreutils}/bin/mv "$tmp" "$cfg_target"
+                fi
+              )
+            ''}
+          fi
+        '';
+      })
+
       (lib.mkIf cfg.configureAgy {
         home.file.".gemini/config/plugins/local-ai-orchestrator/plugin.json".source =
           "${repoRoot}/plugin.json";
-        home.file.".gemini/config/plugins/local-ai-orchestrator/rules/AGENTS.md".source =
-          "${repoRoot}/rules/AGENTS.md";
         home.file.".gemini/config/plugins/local-ai-orchestrator/skills/local-ai-orchestrator/SKILL.md".source =
           "${repoRoot}/skills/local-ai-orchestrator/SKILL.md";
         home.file.".agents/skills/local-ai-orchestrator/SKILL.md".source =
@@ -504,8 +850,9 @@ in
               fi
               ${pkgs.jq}/bin/jq -n --argjson existing "$existing_mcp" \
                 --arg cmd "${builtPackages.local-ai-mcp}/bin/local-ai-mcp" \
+                --argjson timeout ${toString effectiveMcpClientTimeout} \
                 '$existing | .mcpServers = ((.mcpServers // {}) + {
-                  "local-ai-workers": { command: $cmd, args: [] }
+                  "local-ai-workers": { command: $cmd, args: [], timeoutSeconds: $timeout }
                 })' > "$mcp_tmp"
               ${pkgs.coreutils}/bin/chmod 644 "$mcp_tmp"
               if ! ${pkgs.diffutils}/bin/cmp -s "$mcp_tmp" "$mcp_target"; then
@@ -518,6 +865,7 @@ in
               fi
               now_utc=$(${pkgs.coreutils}/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')
               ${pkgs.jq}/bin/jq -n --argjson existing "$existing_manifest" --arg now "$now_utc" \
+                --argjson components ${lib.escapeShellArg pluginComponentsJson} \
                 '($existing.imports // []) as $imports
                  | ([$imports[] | select(.name == "local-ai-orchestrator") | .importedAt][0] // $now) as $ts
                  | $existing | .imports = (
@@ -525,7 +873,7 @@ in
                        name: "local-ai-orchestrator",
                        source: "local-ai-orchestrator",
                        importedAt: $ts,
-                       components: ["rules", "skills"]
+                       components: $components
                      }]
                    )' > "$manifest_tmp"
               ${pkgs.coreutils}/bin/chmod 644 "$manifest_tmp"
@@ -535,6 +883,11 @@ in
             )
           fi
         '';
+      })
+
+      (lib.mkIf (cfg.configureAgy && cfg.installGlobalRules) {
+        home.file.".gemini/config/plugins/local-ai-orchestrator/rules/AGENTS.md".source =
+          "${repoRoot}/rules/AGENTS.md";
       })
 
       (lib.mkIf cfg.configurePi {

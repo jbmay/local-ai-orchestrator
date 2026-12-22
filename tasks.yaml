@@ -10,12 +10,13 @@ tasks:
     actions:
       - cmd: python3 -m py_compile src/*.py tests/*.py
       - cmd: bash -n scripts/install.sh bin/agy-delegate
-      - cmd: sh -n bin/local-ai-mcp bin/local-ai-wake bin/local-ai-worker bin/local-ai-sdk-install
+      - cmd: sh -n bin/local-ai-mcp bin/local-ai-wake bin/local-ai-worker bin/local-ai-wave bin/local-ai-orchestrate bin/local-ai-dashboard bin/local-ai-benchmark bin/local-ai-sdk-install
 
   - name: test
-    description: Run all Python unit tests
+    description: Run all Python and OpenCode plugin unit tests
     actions:
       - cmd: python3 -m unittest discover -s tests -v
+      - cmd: if command -v node >/dev/null 2>&1; then node --test plugins/opencode-orchestrator/orchestrator.test.mjs; fi
 
   - name: validate-plugins
     description: Validate Antigravity plugin manifest, example configs, and automation JSON files
@@ -114,7 +115,7 @@ tasks:
           cp -a bin/* "$FULL_STAGE/bin/"
           chmod 755 "$FULL_STAGE/bin/"*
           cp -a src/*.py "$FULL_STAGE/src/"
-          cp -a plugin.json rules skills prompts agents examples LICENSE README.md version.txt "$FULL_STAGE/"
+          cp -a plugin.json rules skills prompts agents plugins examples LICENSE README.md version.txt "$FULL_STAGE/"
           if [ -f CHANGELOG.md ]; then
             cp -a CHANGELOG.md "$FULL_STAGE/"
           fi

@@ -21,6 +21,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 import local_ai_config as cfg_mod  # noqa: E402
 import local_ai_mcp as mcp_mod  # noqa: E402
 import local_ai_runner as runner_mod  # noqa: E402
+import local_ai_sessions as sessions_mod  # noqa: E402
 import local_ai_wake as wake_mod  # noqa: E402
 
 
@@ -55,7 +56,10 @@ class ConfigAndSchemaTests(unittest.TestCase):
         cfg = cfg_mod.load_config(REPO_ROOT / "examples" / "config.dual-host-wol.json")
         tools = mcp_mod.build_tools_schema(cfg)
         names = [t["name"] for t in tools]
-        self.assertEqual(names, ["local_ai_status", "run_worker", "run_parallel_workers", "wake_endpoint"])
+        self.assertEqual(
+            names,
+            ["local_ai_status", "run_worker", "run_parallel_workers", "wake_endpoint", "worker_session", "benchmark_roles"],
+        )
 
         run_worker = next(t for t in tools if t["name"] == "run_worker")
         self.assertEqual(
@@ -73,13 +77,114 @@ class ConfigAndSchemaTests(unittest.TestCase):
         role, endpoint, err = cfg.get_role("fast-worker")
         self.assertIsNone(err)
         assert role is not None and endpoint is not None
-        overlay = runner_mod.build_opencode_provider_overlay(role, endpoint)
+        overlay = runner_mod.build_opencode_provider_overlay(
+            role,
+            endpoint,
+            effort="high",
+            provider_timeout_seconds=2400,
+        )
         self.assertEqual(overlay["small_model"], "gpu-node/gpu-worker-model")
         self.assertEqual(
             overlay["provider"]["gpu-node"]["options"]["baseURL"],
             "http://192.0.2.50:8080/v1",
         )
+        self.assertEqual(overlay["provider"]["gpu-node"]["options"]["timeout"], 2400000)
         self.assertIn("gpu-worker-model", overlay["provider"]["gpu-node"]["models"])
+        self.assertEqual(
+            overlay["provider"]["gpu-node"]["models"]["gpu-worker-model"]["options"]["reasoningEffort"],
+            "high",
+        )
+        self.assertIn("xhigh", overlay["provider"]["gpu-node"]["models"]["gpu-worker-model"]["variants"])
+
+    def test_configurable_timeouts_and_xhigh_effort(self) -> None:
+        raw = {
+            "default_timeout_seconds": 1500,
+            "max_timeout_seconds": 4200,
+            "prewarm_timeout_seconds": 900,
+            "provider_timeout_seconds": 4200,
+            "endpoints": {"ep": {"url": "http://127.0.0.1:8080", "api": "openai"}},
+            "roles": {
+                "r1": {
+                    "endpoint": "ep",
+                    "model": "m1",
+                    "default_effort": "xhigh",
+                    "timeout_seconds": 2400,
+                }
+            },
+        }
+        cfg = cfg_mod.parse_config_dict(raw, Path("/tmp/test-timeouts.json"))
+        self.assertEqual(cfg.default_timeout_seconds, 1500)
+        self.assertEqual(cfg.max_timeout_seconds, 4200)
+        self.assertEqual(cfg.prewarm_timeout_seconds, 900)
+        self.assertEqual(cfg.provider_timeout_seconds, 4200)
+        self.assertEqual(cfg.roles["r1"].default_effort, "xhigh")
+        self.assertEqual(cfg.roles["r1"].timeout_seconds, 2400)
+
+        tools = mcp_mod.build_tools_schema(cfg)
+        run_worker = next(t for t in tools if t["name"] == "run_worker")
+        t_schema = run_worker["inputSchema"]["properties"]["timeout_seconds"]
+        self.assertEqual(t_schema["default"], 1500)
+        self.assertEqual(t_schema["maximum"], 4200)
+        self.assertIn("xhigh", run_worker["inputSchema"]["properties"]["reasoning_effort"]["enum"])
+
+    def test_jsonl_metrics_parsing_and_formatting(self) -> None:
+        oc_jsonl = "\n".join(
+            [
+                json.dumps({"type": "tool_use", "part": {"tool": "read"}}),
+                json.dumps({"type": "text", "part": {"text": "## Findings\n- ok"}}),
+                json.dumps(
+                    {
+                        "type": "step_finish",
+                        "part": {
+                            "tokens": {
+                                "input": 1000,
+                                "output": 200,
+                                "reasoning": 50,
+                                "cache": {"read": 400},
+                            }
+                        },
+                    }
+                ),
+            ]
+        )
+        oc_text, oc_metrics = runner_mod._parse_opencode_jsonl(oc_jsonl)
+        self.assertEqual(oc_text, "## Findings\n- ok")
+        self.assertEqual(oc_metrics["turns"], 1)
+        self.assertEqual(oc_metrics["tool_calls"], 1)
+        self.assertEqual(oc_metrics["total_tokens"], 1250)
+        self.assertEqual(oc_metrics["cached_tokens"], 400)
+
+        summary = mcp_mod.format_metrics_summary(oc_metrics)
+        self.assertIn("turns=1", summary)
+        self.assertIn("tools=1", summary)
+        self.assertIn("tokens=1250", summary)
+
+        pi_jsonl = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "message_end",
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "toolCall", "name": "read"},
+                                {"type": "text", "text": "done"},
+                            ],
+                            "usage": {"inputTokens": 500, "outputTokens": 100, "totalTokens": 600},
+                        },
+                    }
+                )
+            ]
+        )
+        pi_text, pi_metrics = runner_mod._parse_pi_jsonl(pi_jsonl)
+        self.assertEqual(pi_text, "done")
+        self.assertEqual(pi_metrics["turns"], 1)
+        self.assertEqual(pi_metrics["tool_calls"], 1)
+        self.assertEqual(pi_metrics["total_tokens"], 600)
+
+        plain_text, plain_metrics = runner_mod._parse_opencode_jsonl("plain text output")
+        self.assertEqual(plain_text, "plain text output")
+        self.assertIsNone(plain_metrics["turns"])
 
     def test_scout_and_worker_command_policies(self) -> None:
         self.assertIsNone(runner_mod.validate_scout_command("git status -sb"))
@@ -106,7 +211,154 @@ class ConfigAndSchemaTests(unittest.TestCase):
             cfg=cfg,
         )
         assert list_resp is not None
-        self.assertEqual(len(list_resp["result"]["tools"]), 4)
+        tools = list_resp["result"]["tools"]
+        self.assertEqual(len(tools), 6)
+        tool_names = {t["name"] for t in tools}
+        self.assertIn("benchmark_roles", tool_names)
+        for tool_name in ("local_ai_status", "run_worker", "run_parallel_workers", "worker_session"):
+            tool_def = next(t for t in tools if t["name"] == tool_name)
+            self.assertIn("timeout or disconnect", tool_def["description"].lower())
+
+    def test_durable_session_store_attach_cancel_and_orphan_reconciliation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "sessions.db"
+            raw = {
+                "state_db": str(db_path),
+                "endpoints": {"primary": {"url": "http://127.0.0.1:8080", "api": "openai"}},
+                "roles": {"worker": {"endpoint": "primary", "model": "demo-model", "mode": "edit"}},
+            }
+            cfg = cfg_mod.parse_config_dict(raw, Path(tmp) / "config.json")
+            role, endpoint, err = cfg.get_role("worker")
+            self.assertIsNone(err)
+            assert role is not None and endpoint is not None
+
+            store = mcp_mod.get_session_store(cfg)
+            try:
+                sid, handle = store.register(
+                    tool="run_worker",
+                    role=role,
+                    endpoint=endpoint,
+                    backend="opencode",
+                    cwd=tmp,
+                    prompt="Implement feature X",
+                    effort="medium",
+                    phase="running",
+                )
+
+                # Non-blocking attach (wait_seconds=0) while running returns still_running=True.
+                ok_poll, poll_text = mcp_mod.tool_worker_session(
+                    cfg, {"action": "attach", "session_id": sid, "wait_seconds": 0}
+                )
+                self.assertTrue(ok_poll)
+                poll_data = json.loads(poll_text)
+                self.assertTrue(poll_data["still_running"])
+                self.assertEqual(poll_data["status"], "running")
+
+                # List via worker_session and local_ai_status both show the active session.
+                ok_list, list_text = mcp_mod.tool_worker_session(cfg, {"action": "list"})
+                self.assertTrue(ok_list)
+                list_data = json.loads(list_text)
+                self.assertEqual(list_data["active_count"], 1)
+                self.assertEqual(list_data["active"][0]["session_id"], sid)
+
+                ok_status, status_text = mcp_mod.tool_local_ai_status(cfg, {})
+                self.assertTrue(ok_status)
+                status_data = json.loads(status_text)
+                self.assertEqual(status_data["sessions"]["active_count"], 1)
+
+                # Blocking attach wakes up when a background thread finishes the session and returns full output.
+                metrics = {"turns": 3, "tool_calls": 4, "total_tokens": 1200}
+
+                def _finish_soon() -> None:
+                    import time
+
+                    time.sleep(0.05)
+                    store.finish(
+                        sid,
+                        ok=True,
+                        exit_code=0,
+                        duration_s=4.2,
+                        output="## Changes\n- full durable output",
+                        metrics=metrics,
+                    )
+
+                finisher = threading.Thread(target=_finish_soon, daemon=True)
+                finisher.start()
+                ok_attach, attach_text = mcp_mod.tool_worker_session(
+                    cfg, {"action": "attach", "session_id": sid, "wait_seconds": 5}
+                )
+                finisher.join(timeout=2)
+                self.assertTrue(ok_attach)
+                self.assertIn(f"session={sid}", attach_text)
+                self.assertIn("tokens=1200", attach_text)
+                self.assertIn("full durable output", attach_text)
+                self.assertFalse(handle.cancel_event.is_set())
+
+                # Cancel invokes registered callback and records cancelled state.
+                sid_cancel, cancel_handle = store.register(
+                    tool="run_worker",
+                    role=role,
+                    endpoint=endpoint,
+                    backend="opencode",
+                    cwd=tmp,
+                    prompt="Cancelable task",
+                    effort="medium",
+                    phase="running",
+                )
+                cb_called = threading.Event()
+                store.attach_process(sid_cancel, None, cb_called.set)
+                ok_cancel, cancel_text = mcp_mod.tool_worker_session(
+                    cfg, {"action": "cancel", "session_id": sid_cancel}
+                )
+                self.assertTrue(ok_cancel)
+                self.assertTrue(cb_called.is_set())
+                self.assertTrue(cancel_handle.cancel_event.is_set())
+                self.assertIn("Cancellation requested", json.loads(cancel_text)["message"])
+                store.finish(
+                    sid_cancel,
+                    ok=False,
+                    exit_code=130,
+                    duration_s=0.1,
+                    output="Cancelled by coordinator.",
+                    cancelled=True,
+                )
+
+                # Simulated MCP restart: dead server_pid row becomes 'orphaned', completed row remains attachable.
+                dead_store = sessions_mod.SessionStore(db_path, server_pid=999999)
+                dead_sid, _ = dead_store.register(
+                    tool="run_worker",
+                    role=role,
+                    endpoint=endpoint,
+                    backend="sdk",
+                    cwd=tmp,
+                    prompt="Interrupted on server exit",
+                    effort="medium",
+                    phase="running",
+                )
+                dead_store.close()
+
+                # Evict cached store to simulate a fresh MCP server process opening the same DB.
+                with mcp_mod._STORE_LOCK:
+                    old = mcp_mod._STORES.pop(db_path.resolve(), None) or mcp_mod._STORES.pop(db_path, None)
+                    if old is not None:
+                        old.close()
+
+                restarted_store = mcp_mod.get_session_store(cfg)
+                snap_restarted = restarted_store.snapshot()
+                self.assertEqual(snap_restarted["active_count"], 0)
+                orphan_row = next(r for r in snap_restarted["recent"] if r["session_id"] == dead_sid)
+                self.assertEqual(orphan_row["status"], "orphaned")
+
+                ok_reattach, reattach_text = mcp_mod.tool_worker_session(
+                    cfg, {"action": "attach", "session_id": sid, "wait_seconds": 0}
+                )
+                self.assertTrue(ok_reattach)
+                self.assertIn("full durable output", reattach_text)
+            finally:
+                with mcp_mod._STORE_LOCK:
+                    cached = mcp_mod._STORES.pop(db_path.resolve(), None) or mcp_mod._STORES.pop(db_path, None)
+                    if cached is not None:
+                        cached.close()
 
     def test_version_files_are_synchronized(self) -> None:
         version_txt = (REPO_ROOT / "version.txt").read_text(encoding="utf-8").strip()
@@ -231,15 +483,22 @@ class PortabilityTests(unittest.TestCase):
             self.assertIn("agy-delegate", proc.stderr)
 
     def test_no_personal_hardware_hardcoded_in_repo(self) -> None:
-        forbidden = ("192.168.1.43", "strix-halo", "windows-4090", "chrundle", "corsair-workstation")
+        forbidden_patterns = (
+            ("private RFC1918 IPv4", re.compile(r"\b(?:192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)\b")),
+            ("Tailscale CGNAT IPv4", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b")),
+            ("Tailscale domain", re.compile(r"\.ts\.net\b", re.IGNORECASE)),
+            ("personal home path", re.compile(r"(?:/home/|/Users/)[a-zA-Z0-9._-]+/")),
+            ("personal workspace marker", re.compile(r"\b(?:nixos-flake|github-personal)\b", re.IGNORECASE)),
+        )
         for path in REPO_ROOT.rglob("*"):
             if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
                 continue
             if path == Path(__file__).resolve():
                 continue
-            text = path.read_text(encoding="utf-8", errors="replace").lower()
-            for token in forbidden:
-                self.assertNotIn(token, text, msg=f"Found personal token {token!r} in {path}")
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for label, pattern in forbidden_patterns:
+                match = pattern.search(text)
+                self.assertIsNone(match, msg=f"Found {label} ({match.group(0) if match else ''}) in {path}")
 
 
 if __name__ == "__main__":
