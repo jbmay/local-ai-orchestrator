@@ -19,9 +19,6 @@ REPO_ROOT=$(cd "$BIN_DIR/.." && pwd)
 export LOCAL_AI_PI_SCOUT_SKILL="${LOCAL_AI_PI_SCOUT_SKILL:-$REPO_ROOT/skills/pi-read-only-scout/SKILL.md}"
 
 sdk_venv="${LOCAL_AI_SDK_VENV:-${XDG_DATA_HOME:-$HOME/.local/share}/local-ai-orchestrator/sdk-venv}"
-if [ ! -d "$sdk_venv" ] && [ -d "${XDG_DATA_HOME:-$HOME/.local/share}/local-ai/sdk-venv" ]; then
-  sdk_venv="${XDG_DATA_HOME:-$HOME/.local/share}/local-ai/sdk-venv"
-fi
 export LOCAL_AI_SDK_VENV="$sdk_venv"
 for site in "$sdk_venv"/lib/python*/site-packages; do
   if [ -d "$site" ]; then

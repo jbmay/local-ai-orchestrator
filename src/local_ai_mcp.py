@@ -438,6 +438,18 @@ def build_tools_schema(cfg: OrchestratorConfig) -> list[dict[str, Any]]:
                         "default": 180,
                         "description": "Per-probe timeout in seconds.",
                     },
+                    "context_sizes": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 16,
+                        "items": {"type": "integer", "minimum": 0, "maximum": 2097152},
+                        "description": "Optional list of target prompt context sizes in tokens to sweep (e.g. [0, 8192, 32768]). Defaults to [0] (short prompt).",
+                    },
+                    "cache_bust": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Prepend a unique nonce per probe so KV prefix caching does not skew prefill measurements.",
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -770,6 +782,12 @@ def tool_benchmark_roles(cfg: OrchestratorConfig, args: dict[str, Any]) -> tuple
     raw_roles = args.get("roles")
     if raw_roles is not None and (not isinstance(raw_roles, list) or not all(isinstance(r, str) for r in raw_roles)):
         return False, "'roles' must be an array of role name strings."
+    raw_ctx = args.get("context_sizes")
+    context_sizes: list[int] | None = None
+    if raw_ctx is not None:
+        if not isinstance(raw_ctx, list) or any(isinstance(x, bool) or not isinstance(x, int) for x in raw_ctx):
+            return False, "'context_sizes' must be an array of integer token counts."
+        context_sizes = [int(x) for x in raw_ctx]
     store = get_session_store(cfg)
     ok, report = run_role_benchmark(
         cfg,
@@ -784,6 +802,8 @@ def tool_benchmark_roles(cfg: OrchestratorConfig, args: dict[str, Any]) -> tuple
         wake=bool(args.get("wake", True)),
         seed_store=bool(args.get("seed_store", True)),
         timeout_seconds=int(args.get("timeout_seconds", 180)),
+        context_sizes=context_sizes,
+        cache_bust=bool(args.get("cache_bust", True)),
     )
     return ok, json.dumps(report, indent=2)
 

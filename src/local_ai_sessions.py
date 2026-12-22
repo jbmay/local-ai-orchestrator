@@ -311,7 +311,7 @@ class SessionStore:
         server_pid: int | None = None,
         max_finished_rows: int = 100,
         host_id: str | None = None,
-        max_event_bytes: int = 2_097_152,
+        max_event_bytes: int = 8_388_608,
         dashboard: DashboardConfig | None = None,
         reconcile_local_pids: bool = True,
     ) -> None:
@@ -489,6 +489,31 @@ class SessionStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_wave_queues_root ON wave_queues(root_session_id);"
         )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS role_perf_baselines (
+                role TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                model TEXT NOT NULL,
+                active_slots INTEGER NOT NULL,
+                context_tokens INTEGER NOT NULL DEFAULT 0,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                duration_s REAL NOT NULL,
+                decode_tok_s REAL NOT NULL,
+                aggregate_tok_s REAL NOT NULL,
+                prefill_tok_s REAL,
+                ttft_s REAL,
+                raw_duration_s REAL,
+                raw_output_tokens INTEGER,
+                baseline_task_tokens INTEGER NOT NULL DEFAULT 4000,
+                recorded_at TEXT NOT NULL,
+                PRIMARY KEY (role, active_slots, context_tokens)
+            );
+            """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_role_perf_baselines_role ON role_perf_baselines(role, active_slots, context_tokens);"
+        )
 
         # Backfill root_session_id for legacy sessions/wave_queues that only stored parent_session_id.
         missing_roots = self._conn.execute(
@@ -519,6 +544,83 @@ class SessionStore:
                     "UPDATE wave_queues SET root_session_id = ? WHERE wave_id = ?",
                     (resolved_root, r["wave_id"]),
                 )
+
+        # Backfill durable benchmark baselines from any existing benchmark_roles rows in sessions.
+        legacy_bench_rows = self._conn.execute(
+            """
+            SELECT role, endpoint, model, active_slots, duration_s, metrics_json, started_at, finished_at
+            FROM sessions
+            WHERE tool = 'benchmark_roles'
+              AND status = 'completed'
+              AND duration_s IS NOT NULL
+              AND duration_s > 0.5
+            ORDER BY COALESCE(finished_at, started_at) DESC, rowid DESC
+            """
+        ).fetchall()
+        for r in legacy_bench_rows:
+            raw_m = r["metrics_json"]
+            if not isinstance(raw_m, str) or not raw_m:
+                continue
+            try:
+                m = json.loads(raw_m)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(m, dict):
+                continue
+            dur_val = float(r["duration_s"])
+            slots_raw = r["active_slots"] if r["active_slots"] is not None else m.get("benchmark_slots")
+            slots_k = max(1, int(slots_raw or 1))
+            ctx_tok = max(0, int(m.get("benchmark_context_tokens") or 0))
+            prompt_tok = max(0, int(m.get("input_tokens") or m.get("prefill_tokens") or 0))
+            dec_val = m.get("decode_tok_s") or m.get("benchmark_tok_s")
+            if not isinstance(dec_val, (int, float)) or float(dec_val) <= 0:
+                out_t = m.get("output_tokens") if isinstance(m.get("output_tokens"), int) else 0
+                think_t = m.get("reasoning_tokens") if isinstance(m.get("reasoning_tokens"), int) else 0
+                gen_t = out_t + think_t
+                if gen_t <= 0 and isinstance(m.get("total_tokens"), int):
+                    gen_t = int(m["total_tokens"])
+                dec_val = float(gen_t) / dur_val if gen_t > 0 else 0.0
+            dec_tok_s = float(dec_val or 0.0)
+            if dec_tok_s <= 0:
+                continue
+            agg_raw = m.get("benchmark_aggregate_tok_s")
+            agg_tok_s = float(agg_raw) if isinstance(agg_raw, (int, float)) and float(agg_raw) > 0 else round(dec_tok_s * slots_k, 1)
+            pref_raw = m.get("prefill_tok_s")
+            pref_tok_s = float(pref_raw) if isinstance(pref_raw, (int, float)) and float(pref_raw) > 0 else None
+            ttft_raw = m.get("benchmark_ttft_s")
+            ttft_val = float(ttft_raw) if isinstance(ttft_raw, (int, float)) and float(ttft_raw) >= 0 else None
+            raw_dur_raw = m.get("benchmark_raw_duration_s")
+            raw_dur = float(raw_dur_raw) if isinstance(raw_dur_raw, (int, float)) else None
+            raw_out_raw = m.get("benchmark_raw_output_tokens")
+            raw_out = int(raw_out_raw) if isinstance(raw_out_raw, int) else None
+            base_tok = int(m.get("output_tokens") or 4000)
+            rec_at = str(r["finished_at"] or r["started_at"] or _utc_now_iso())
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO role_perf_baselines (
+                    role, endpoint, model, active_slots, context_tokens, prompt_tokens,
+                    duration_s, decode_tok_s, aggregate_tok_s, prefill_tok_s, ttft_s,
+                    raw_duration_s, raw_output_tokens, baseline_task_tokens, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(r["role"]),
+                    str(r["endpoint"] or "unknown"),
+                    str(r["model"] or "unknown"),
+                    slots_k,
+                    ctx_tok,
+                    prompt_tok,
+                    dur_val,
+                    round(dec_tok_s, 1),
+                    round(agg_tok_s, 1),
+                    round(pref_tok_s, 1) if pref_tok_s is not None else None,
+                    round(ttft_val, 3) if ttft_val is not None else None,
+                    round(raw_dur, 3) if raw_dur is not None else None,
+                    raw_out,
+                    base_tok,
+                    rec_at,
+                ),
+            )
         self._conn.commit()
 
     def close(self) -> None:
@@ -672,6 +774,21 @@ class SessionStore:
         payload_str = json.dumps(payload, separators=(",", ":"))
         payload_len = len(payload_str.encode("utf-8"))
 
+        if event_type == "metrics":
+            cur = self._conn.execute(
+                """
+                UPDATE sessions
+                SET last_heartbeat_at = ?, metrics_json = ?
+                WHERE session_id = ?
+                """,
+                (now_iso, payload_str, session_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            self._conn.commit()
+            self._push_session_locked(session_id)
+            return None
+
         cur_seq = self._event_seq.get(session_id)
         cur_bytes = self._event_bytes.get(session_id)
         is_truncated = session_id in self._event_truncated
@@ -696,46 +813,79 @@ class SessionStore:
                 self._event_truncated.add(session_id)
 
         if event_type in _VERBOSE_EVENT_TYPES:
-            if is_truncated:
-                self._conn.execute(
-                    "UPDATE sessions SET last_heartbeat_at = ? WHERE session_id = ?",
-                    (now_iso, session_id),
-                )
-                self._conn.commit()
-                return None
+            if payload_len > self.max_event_bytes:
+                slim = dict(payload)
+                keep_budget = max(256, self.max_event_bytes // 2)
+                for key in ("text", "output", "input"):
+                    if isinstance(slim.get(key), str) and len(slim[key]) > keep_budget:
+                        slim[key] = slim[key][:keep_budget] + f"\n...[truncated {len(slim[key]) - keep_budget} chars]"
+                payload = slim
+                payload_str = json.dumps(payload, separators=(",", ":"))
+                payload_len = len(payload_str.encode("utf-8"))
+                if payload_len > self.max_event_bytes:
+                    payload = {"truncated": True, "original_event": event_type}
+                    payload_str = json.dumps(payload, separators=(",", ":"))
+                    payload_len = len(payload_str.encode("utf-8"))
+
             if cur_bytes + payload_len > self.max_event_bytes:
-                trunc_seq = cur_seq + 1
-                trunc_payload = {"limit_bytes": self.max_event_bytes}
-                trunc_json = json.dumps(trunc_payload, separators=(",", ":"))
-                self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO session_events (session_id, seq, ts, event_type, payload_json)
-                    VALUES (?, ?, ?, 'truncated', ?)
-                    """,
-                    (session_id, trunc_seq, now_iso, trunc_json),
-                )
-                self._conn.execute(
-                    """
-                    UPDATE sessions
-                    SET events_truncated = 1, last_heartbeat_at = ?
-                    WHERE session_id = ?
-                    """,
-                    (now_iso, session_id),
-                )
-                self._conn.commit()
-                self._event_seq[session_id] = trunc_seq
-                self._event_truncated.add(session_id)
-                if self._pusher is not None:
-                    self._pusher.enqueue_event(
-                        {
-                            "session_id": session_id,
-                            "seq": trunc_seq,
-                            "ts": now_iso,
-                            "event_type": "truncated",
-                            "payload": trunc_payload,
-                        }
+                target_bytes = max(0, int(self.max_event_bytes * 0.85) - payload_len)
+                trimmed_any = False
+                while cur_bytes > target_bytes:
+                    victims = self._conn.execute(
+                        """
+                        SELECT id, length(CAST(payload_json AS BLOB)) AS blen
+                        FROM session_events
+                        WHERE session_id = ?
+                          AND event_type IN ('text', 'thinking', 'tool_call', 'tool_result', 'stderr', 'metrics')
+                        ORDER BY seq ASC
+                        LIMIT 500
+                        """,
+                        (session_id,),
+                    ).fetchall()
+                    if not victims:
+                        break
+                    del_ids: list[int] = []
+                    for v in victims:
+                        del_ids.append(int(v["id"]))
+                        cur_bytes = max(0, cur_bytes - int(v["blen"] or 0))
+                        trimmed_any = True
+                        if cur_bytes <= target_bytes:
+                            break
+                    placeholders = ", ".join("?" for _ in del_ids)
+                    self._conn.execute(
+                        f"DELETE FROM session_events WHERE id IN ({placeholders})",
+                        tuple(del_ids),
                     )
-                return None
+                if not is_truncated:
+                    cur_seq += 1
+                    trunc_payload = {"limit_bytes": self.max_event_bytes, "mode": "rolling"}
+                    trunc_json = json.dumps(trunc_payload, separators=(",", ":"))
+                    self._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO session_events (session_id, seq, ts, event_type, payload_json)
+                        VALUES (?, ?, ?, 'truncated', ?)
+                        """,
+                        (session_id, cur_seq, now_iso, trunc_json),
+                    )
+                    self._conn.execute(
+                        "UPDATE sessions SET events_truncated = 1 WHERE session_id = ?",
+                        (session_id,),
+                    )
+                    is_truncated = True
+                    self._event_seq[session_id] = cur_seq
+                    self._event_truncated.add(session_id)
+                    if self._pusher is not None:
+                        self._pusher.enqueue_event(
+                            {
+                                "session_id": session_id,
+                                "seq": cur_seq,
+                                "ts": now_iso,
+                                "event_type": "truncated",
+                                "payload": trunc_payload,
+                            }
+                        )
+                if trimmed_any:
+                    cur_bytes = max(0, cur_bytes)
 
         next_seq = cur_seq + 1
         self._conn.execute(
@@ -746,24 +896,14 @@ class SessionStore:
             (session_id, next_seq, now_iso, event_type, payload_str),
         )
         new_bytes = cur_bytes + payload_len
-        if event_type == "metrics":
-            self._conn.execute(
-                """
-                UPDATE sessions
-                SET last_heartbeat_at = ?, event_bytes = ?, metrics_json = ?
-                WHERE session_id = ?
-                """,
-                (now_iso, new_bytes, payload_str, session_id),
-            )
-        else:
-            self._conn.execute(
-                """
-                UPDATE sessions
-                SET last_heartbeat_at = ?, event_bytes = ?
-                WHERE session_id = ?
-                """,
-                (now_iso, new_bytes, session_id),
-            )
+        self._conn.execute(
+            """
+            UPDATE sessions
+            SET last_heartbeat_at = ?, event_bytes = ?
+            WHERE session_id = ?
+            """,
+            (now_iso, new_bytes, session_id),
+        )
         self._conn.commit()
 
         self._event_seq[session_id] = next_seq
@@ -779,8 +919,6 @@ class SessionStore:
                     "payload": payload,
                 }
             )
-            if event_type == "metrics":
-                self._push_session_locked(session_id)
         return next_seq
 
     def append_event(self, session_id: str, event_type: str, payload: dict[str, Any]) -> int | None:
@@ -912,14 +1050,30 @@ class SessionStore:
             """
             DELETE FROM sessions
             WHERE phase = 'finished'
+              AND tool != 'benchmark_roles'
               AND session_id NOT IN (
                 SELECT session_id FROM sessions
-                WHERE phase = 'finished'
+                WHERE phase = 'finished' AND tool != 'benchmark_roles'
                 ORDER BY COALESCE(finished_at, started_at) DESC, rowid DESC
                 LIMIT ?
               )
             """,
             (self.max_finished_rows,),
+        )
+        bench_cap = min(self.max_finished_rows, 30)
+        self._conn.execute(
+            """
+            DELETE FROM sessions
+            WHERE phase = 'finished'
+              AND tool = 'benchmark_roles'
+              AND session_id NOT IN (
+                SELECT session_id FROM sessions
+                WHERE phase = 'finished' AND tool = 'benchmark_roles'
+                ORDER BY COALESCE(finished_at, started_at) DESC, rowid DESC
+                LIMIT ?
+              )
+            """,
+            (bench_cap,),
         )
         self._conn.execute(
             """
@@ -927,6 +1081,118 @@ class SessionStore:
             WHERE session_id NOT IN (SELECT session_id FROM sessions)
             """
         )
+
+    def record_role_benchmark(
+        self,
+        *,
+        role: str,
+        endpoint: str,
+        model: str,
+        active_slots: int,
+        context_tokens: int,
+        prompt_tokens: int,
+        duration_s: float,
+        decode_tok_s: float,
+        aggregate_tok_s: float | None = None,
+        prefill_tok_s: float | None = None,
+        ttft_s: float | None = None,
+        raw_duration_s: float | None = None,
+        raw_output_tokens: int | None = None,
+        baseline_task_tokens: int = 4000,
+    ) -> None:
+        slots_k = max(1, int(active_slots))
+        ctx_tok = max(0, int(context_tokens))
+        agg_val = float(aggregate_tok_s) if aggregate_tok_s is not None else float(decode_tok_s) * slots_k
+        rec_at = _utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO role_perf_baselines (
+                    role, endpoint, model, active_slots, context_tokens, prompt_tokens,
+                    duration_s, decode_tok_s, aggregate_tok_s, prefill_tok_s, ttft_s,
+                    raw_duration_s, raw_output_tokens, baseline_task_tokens, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(role, active_slots, context_tokens) DO UPDATE SET
+                    endpoint = excluded.endpoint,
+                    model = excluded.model,
+                    prompt_tokens = excluded.prompt_tokens,
+                    duration_s = excluded.duration_s,
+                    decode_tok_s = excluded.decode_tok_s,
+                    aggregate_tok_s = excluded.aggregate_tok_s,
+                    prefill_tok_s = excluded.prefill_tok_s,
+                    ttft_s = excluded.ttft_s,
+                    raw_duration_s = excluded.raw_duration_s,
+                    raw_output_tokens = excluded.raw_output_tokens,
+                    baseline_task_tokens = excluded.baseline_task_tokens,
+                    recorded_at = excluded.recorded_at
+                """,
+                (
+                    str(role),
+                    str(endpoint),
+                    str(model),
+                    slots_k,
+                    ctx_tok,
+                    max(0, int(prompt_tokens)),
+                    float(duration_s),
+                    round(float(decode_tok_s), 1),
+                    round(agg_val, 1),
+                    round(float(prefill_tok_s), 1) if prefill_tok_s is not None else None,
+                    round(float(ttft_s), 3) if ttft_s is not None else None,
+                    round(float(raw_duration_s), 3) if raw_duration_s is not None else None,
+                    int(raw_output_tokens) if raw_output_tokens is not None else None,
+                    max(1, int(baseline_task_tokens)),
+                    rec_at,
+                ),
+            )
+            self._conn.commit()
+
+    def list_role_benchmarks(self, role_names: list[str] | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if role_names is not None:
+                wanted = [r for r in role_names if r]
+                if not wanted:
+                    return []
+                placeholders = ", ".join("?" for _ in wanted)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT * FROM role_perf_baselines
+                    WHERE role IN ({placeholders})
+                    ORDER BY role ASC, context_tokens ASC, active_slots ASC
+                    """,
+                    tuple(wanted),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM role_perf_baselines
+                    ORDER BY role ASC, context_tokens ASC, active_slots ASC
+                    """
+                ).fetchall()
+
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "role": str(r["role"]),
+                    "endpoint": str(r["endpoint"]),
+                    "model": str(r["model"]),
+                    "slots": int(r["active_slots"]),
+                    "target_context_tokens": int(r["context_tokens"]),
+                    "prompt_tokens": int(r["prompt_tokens"] or 0),
+                    "seeded_duration_s": round(float(r["duration_s"]), 2),
+                    "per_slot_tok_s": round(float(r["decode_tok_s"]), 1),
+                    "aggregate_tok_s": round(float(r["aggregate_tok_s"]), 1),
+                    "prefill_tok_s": round(float(r["prefill_tok_s"]), 1) if r["prefill_tok_s"] is not None else None,
+                    "ttft_s": round(float(r["ttft_s"]), 3) if r["ttft_s"] is not None else None,
+                    "raw_duration_s": round(float(r["raw_duration_s"]), 3) if r["raw_duration_s"] is not None else None,
+                    "raw_output_tokens": int(r["raw_output_tokens"]) if r["raw_output_tokens"] is not None else None,
+                    "baseline_task_tokens": int(r["baseline_task_tokens"] or 4000),
+                    "recorded_at": str(r["recorded_at"]),
+                    "ok": True,
+                    "skipped": False,
+                }
+            )
+        return out
 
     def update_active_slots(self, session_id: str, active_slots: int) -> None:
         slots = max(1, int(active_slots))
@@ -1114,18 +1380,34 @@ class SessionStore:
         after_seq: int = 0,
         limit: int = 500,
     ) -> list[dict[str, Any]]:
-        cap = max(1, min(int(limit), 2000))
+        cap = max(1, min(int(limit), 5000))
+        after = int(after_seq)
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT seq, ts, event_type, payload_json
-                FROM session_events
-                WHERE session_id = ? AND seq > ?
-                ORDER BY seq ASC
-                LIMIT ?
-                """,
-                (session_id, int(after_seq), cap),
-            ).fetchall()
+            if after == 0:
+                rows = self._conn.execute(
+                    """
+                    SELECT seq, ts, event_type, payload_json FROM (
+                        SELECT seq, ts, event_type, payload_json
+                        FROM session_events
+                        WHERE session_id = ?
+                        ORDER BY seq DESC
+                        LIMIT ?
+                    )
+                    ORDER BY seq ASC
+                    """,
+                    (session_id, cap),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT seq, ts, event_type, payload_json
+                    FROM session_events
+                    WHERE session_id = ? AND seq > ?
+                    ORDER BY seq ASC
+                    LIMIT ?
+                    """,
+                    (session_id, after, cap),
+                ).fetchall()
             out: list[dict[str, Any]] = []
             for row in rows:
                 try:
@@ -1989,9 +2271,19 @@ class SessionStore:
                 if not wanted:
                     return {}
                 placeholders = ", ".join("?" for _ in wanted)
+                baseline_rows = self._conn.execute(
+                    f"""
+                    SELECT role, active_slots, context_tokens, duration_s, decode_tok_s, recorded_at
+                    FROM role_perf_baselines
+                    WHERE duration_s > 0.5
+                      AND role IN ({placeholders})
+                    ORDER BY context_tokens ASC, active_slots ASC
+                    """,
+                    tuple(wanted),
+                ).fetchall()
                 rows = self._conn.execute(
                     f"""
-                    SELECT role, duration_s, metrics_json, active_slots
+                    SELECT role, tool, duration_s, metrics_json, active_slots
                     FROM sessions
                     WHERE status = 'completed'
                       AND duration_s IS NOT NULL
@@ -2002,9 +2294,17 @@ class SessionStore:
                     tuple(wanted),
                 ).fetchall()
             else:
+                baseline_rows = self._conn.execute(
+                    """
+                    SELECT role, active_slots, context_tokens, duration_s, decode_tok_s, recorded_at
+                    FROM role_perf_baselines
+                    WHERE duration_s > 0.5
+                    ORDER BY context_tokens ASC, active_slots ASC
+                    """
+                ).fetchall()
                 rows = self._conn.execute(
                     """
-                    SELECT role, duration_s, metrics_json, active_slots
+                    SELECT role, tool, duration_s, metrics_json, active_slots
                     FROM sessions
                     WHERE status = 'completed'
                       AND duration_s IS NOT NULL
@@ -2012,6 +2312,14 @@ class SessionStore:
                     ORDER BY COALESCE(finished_at, started_at) DESC, rowid DESC
                     """
                 ).fetchall()
+
+        baseline_by_slot: dict[str, dict[int, list[sqlite3.Row]]] = {}
+        baseline_all: dict[str, list[sqlite3.Row]] = {}
+        for brow in baseline_rows:
+            r_name = str(brow["role"])
+            slots_k = max(1, int(brow["active_slots"]))
+            baseline_by_slot.setdefault(r_name, {}).setdefault(slots_k, []).append(brow)
+            baseline_all.setdefault(r_name, []).append(brow)
 
         grouped_by_slot: dict[str, dict[int, list[sqlite3.Row]]] = {}
         grouped_all: dict[str, list[sqlite3.Row]] = {}
@@ -2052,25 +2360,45 @@ class SessionStore:
                         "by_slots": {},
                     }
 
-        for r_name, slot_map in grouped_by_slot.items():
+        for r_name in sorted(set(baseline_by_slot.keys()) | set(grouped_by_slot.keys())):
+            b_slot_map = baseline_by_slot.get(r_name) or {}
+            s_slot_map = grouped_by_slot.get(r_name) or {}
             c_factor = max(0.0, float(c_map.get(r_name, 0.45)))
             by_slots_out: dict[str, dict[str, Any]] = {}
             total_samples = 0
 
-            for k in sorted(slot_map):
-                k_bucket = slot_map[k]
+            for k in sorted(set(b_slot_map.keys()) | set(s_slot_map.keys())):
+                b_rows = b_slot_map.get(k) or []
+                s_rows = s_slot_map.get(k) or []
                 k_dur: float | None = None
                 k_tok: float | None = None
-                for row in reversed(k_bucket):
-                    dur = float(row["duration_s"])
-                    k_dur = dur if k_dur is None else (alpha * dur + (1.0 - alpha) * k_dur)
-                    gen_tok = _extract_gen_tok(row["metrics_json"])
-                    if gen_tok > 0:
-                        tok_rate = float(gen_tok) / dur
-                        k_tok = tok_rate if k_tok is None else (alpha * tok_rate + (1.0 - alpha) * k_tok)
-                total_samples += len(k_bucket)
+                if b_rows:
+                    k_dur = sum(float(br["duration_s"]) for br in b_rows) / len(b_rows)
+                    dec_rates = [float(br["decode_tok_s"]) for br in b_rows if float(br["decode_tok_s"] or 0) > 0]
+                    if dec_rates:
+                        k_tok = sum(dec_rates) / len(dec_rates)
+                    real_rows = [sr for sr in s_rows if sr["tool"] != "benchmark_roles"]
+                    for row in reversed(real_rows):
+                        dur = float(row["duration_s"])
+                        k_dur = dur if k_dur is None else (alpha * dur + (1.0 - alpha) * k_dur)
+                        gen_tok = _extract_gen_tok(row["metrics_json"])
+                        if gen_tok > 0:
+                            tok_rate = float(gen_tok) / dur
+                            k_tok = tok_rate if k_tok is None else (alpha * tok_rate + (1.0 - alpha) * k_tok)
+                    bucket_samples = len(b_rows) + len(real_rows)
+                else:
+                    for row in reversed(s_rows):
+                        dur = float(row["duration_s"])
+                        k_dur = dur if k_dur is None else (alpha * dur + (1.0 - alpha) * k_dur)
+                        gen_tok = _extract_gen_tok(row["metrics_json"])
+                        if gen_tok > 0:
+                            tok_rate = float(gen_tok) / dur
+                            k_tok = tok_rate if k_tok is None else (alpha * tok_rate + (1.0 - alpha) * k_tok)
+                    bucket_samples = len(s_rows)
+
+                total_samples += bucket_samples
                 by_slots_out[str(k)] = {
-                    "samples": len(k_bucket),
+                    "samples": bucket_samples,
                     "ewma_duration_s": round(k_dur, 2) if k_dur is not None else None,
                     "ewma_tok_s": round(k_tok, 1) if k_tok is not None else None,
                 }
@@ -2083,7 +2411,24 @@ class SessionStore:
             else:
                 norm_dur_ewma: float | None = None
                 norm_tok_ewma: float | None = None
-                for row in reversed(grouped_all.get(r_name, [])):
+                b_all = baseline_all.get(r_name) or []
+                if b_all:
+                    norm_durs = [
+                        float(br["duration_s"]) / (1.0 + c_factor * (max(1, int(br["active_slots"])) - 1))
+                        for br in b_all
+                    ]
+                    norm_toks = [
+                        float(br["decode_tok_s"]) * (1.0 + c_factor * (max(1, int(br["active_slots"])) - 1))
+                        for br in b_all
+                        if float(br["decode_tok_s"] or 0) > 0
+                    ]
+                    norm_dur_ewma = sum(norm_durs) / len(norm_durs)
+                    if norm_toks:
+                        norm_tok_ewma = sum(norm_toks) / len(norm_toks)
+                    tail_sessions = [sr for sr in grouped_all.get(r_name, []) if sr["tool"] != "benchmark_roles"]
+                else:
+                    tail_sessions = grouped_all.get(r_name, [])
+                for row in reversed(tail_sessions):
                     dur = float(row["duration_s"])
                     slots = max(1, int(row["active_slots"])) if row["active_slots"] is not None else 1
                     scale = 1.0 + c_factor * (slots - 1)

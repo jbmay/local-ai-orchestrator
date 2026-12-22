@@ -483,15 +483,22 @@ class PortabilityTests(unittest.TestCase):
             self.assertIn("agy-delegate", proc.stderr)
 
     def test_no_personal_hardware_hardcoded_in_repo(self) -> None:
-        forbidden = ("192.168.1.43", "strix-halo", "windows-4090", "chrundle", "corsair-workstation")
+        forbidden_patterns = (
+            ("private RFC1918 IPv4", re.compile(r"\b(?:192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)\b")),
+            ("Tailscale CGNAT IPv4", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b")),
+            ("Tailscale domain", re.compile(r"\.ts\.net\b", re.IGNORECASE)),
+            ("personal home path", re.compile(r"(?:/home/|/Users/)[a-zA-Z0-9._-]+/")),
+            ("personal workspace marker", re.compile(r"\b(?:nixos-flake|github-personal)\b", re.IGNORECASE)),
+        )
         for path in REPO_ROOT.rglob("*"):
             if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
                 continue
             if path == Path(__file__).resolve():
                 continue
-            text = path.read_text(encoding="utf-8", errors="replace").lower()
-            for token in forbidden:
-                self.assertNotIn(token, text, msg=f"Found personal token {token!r} in {path}")
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for label, pattern in forbidden_patterns:
+                match = pattern.search(text)
+                self.assertIsNone(match, msg=f"Found {label} ({match.group(0) if match else ''}) in {path}")
 
 
 if __name__ == "__main__":

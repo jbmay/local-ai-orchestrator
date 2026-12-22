@@ -28,6 +28,7 @@
         let
           srcDir = ./src;
           piScoutSkill = ./skills/pi-read-only-scout/SKILL.md;
+          opencodeOrchestratorPlugin = ./plugins/opencode-orchestrator/orchestrator.js;
           commonInputs = [
             pkgs.bash
             pkgs.coreutils
@@ -37,9 +38,6 @@
 
           sdkEnvSetup = ''
             sdk_venv="''${LOCAL_AI_SDK_VENV:-''${XDG_DATA_HOME:-$HOME/.local/share}/local-ai-orchestrator/sdk-venv}"
-            if [ ! -d "$sdk_venv" ] && [ -d "''${XDG_DATA_HOME:-$HOME/.local/share}/local-ai/sdk-venv" ]; then
-              sdk_venv="''${XDG_DATA_HOME:-$HOME/.local/share}/local-ai/sdk-venv"
-            fi
             export LOCAL_AI_SDK_VENV="$sdk_venv"
             for site in "$sdk_venv"/lib/python*/site-packages; do
               if [ -d "$site" ]; then
@@ -54,6 +52,7 @@
             runtimeInputs = commonInputs;
             text = ''
               export LOCAL_AI_PI_SCOUT_SKILL="''${LOCAL_AI_PI_SCOUT_SKILL:-${piScoutSkill}}"
+              export LOCAL_AI_BUNDLED_OPENCODE_ORCHESTRATOR_PLUGIN="''${LOCAL_AI_BUNDLED_OPENCODE_ORCHESTRATOR_PLUGIN:-${opencodeOrchestratorPlugin}}"
               ${sdkEnvSetup}
               export PYTHONPATH="${srcDir}''${PYTHONPATH:+:$PYTHONPATH}"
               exec python3 ${srcDir}/local_ai_mcp.py "$@"
@@ -77,6 +76,7 @@
             runtimeInputs = commonInputs;
             text = ''
               export LOCAL_AI_PI_SCOUT_SKILL="''${LOCAL_AI_PI_SCOUT_SKILL:-${piScoutSkill}}"
+              export LOCAL_AI_BUNDLED_OPENCODE_ORCHESTRATOR_PLUGIN="''${LOCAL_AI_BUNDLED_OPENCODE_ORCHESTRATOR_PLUGIN:-${opencodeOrchestratorPlugin}}"
               ${sdkEnvSetup}
               export PYTHONPATH="${srcDir}''${PYTHONPATH:+:$PYTHONPATH}"
               exec python3 ${srcDir}/local_ai_worker.py "$@"
@@ -88,6 +88,7 @@
             runtimeInputs = commonInputs;
             text = ''
               export LOCAL_AI_PI_SCOUT_SKILL="''${LOCAL_AI_PI_SCOUT_SKILL:-${piScoutSkill}}"
+              export LOCAL_AI_BUNDLED_OPENCODE_ORCHESTRATOR_PLUGIN="''${LOCAL_AI_BUNDLED_OPENCODE_ORCHESTRATOR_PLUGIN:-${opencodeOrchestratorPlugin}}"
               ${sdkEnvSetup}
               export PYTHONPATH="${srcDir}''${PYTHONPATH:+:$PYTHONPATH}"
               exec python3 ${srcDir}/local_ai_wave.py "$@"
@@ -104,6 +105,7 @@
             ];
             text = ''
               export LOCAL_AI_PI_SCOUT_SKILL="''${LOCAL_AI_PI_SCOUT_SKILL:-${piScoutSkill}}"
+              export LOCAL_AI_BUNDLED_OPENCODE_ORCHESTRATOR_PLUGIN="''${LOCAL_AI_BUNDLED_OPENCODE_ORCHESTRATOR_PLUGIN:-${opencodeOrchestratorPlugin}}"
               ${sdkEnvSetup}
               export PYTHONPATH="${srcDir}''${PYTHONPATH:+:$PYTHONPATH}"
               exec python3 ${srcDir}/local_ai_orchestrate.py "$@"
@@ -115,7 +117,7 @@
             runtimeInputs = [
               pkgs.coreutils
               pythonPackage
-            ];
+            ] ++ extraRuntimePackages;
             text = ''
               export PYTHONPATH="${srcDir}''${PYTHONPATH:+:$PYTHONPATH}"
               exec python3 ${srcDir}/local_ai_dashboard.py "$@"
@@ -127,6 +129,7 @@
             runtimeInputs = commonInputs;
             text = ''
               export LOCAL_AI_PI_SCOUT_SKILL="''${LOCAL_AI_PI_SCOUT_SKILL:-${piScoutSkill}}"
+              export LOCAL_AI_BUNDLED_OPENCODE_ORCHESTRATOR_PLUGIN="''${LOCAL_AI_BUNDLED_OPENCODE_ORCHESTRATOR_PLUGIN:-${opencodeOrchestratorPlugin}}"
               ${sdkEnvSetup}
               export PYTHONPATH="${srcDir}''${PYTHONPATH:+:$PYTHONPATH}"
               exec python3 ${srcDir}/local_ai_benchmark.py "$@"

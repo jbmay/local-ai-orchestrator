@@ -603,6 +603,7 @@ class PlanExecuteModeTests(unittest.TestCase):
             fake_plugin.write_text("// mock plugin\n", encoding="utf-8")
 
             calls: list[dict[str, object]] = []
+            mid_execute_metrics: list[dict[str, object]] = []
             orig_prewarm = orch_mod.prewarm_model
             orig_run = orch_mod.run_worker_backend
 
@@ -616,6 +617,19 @@ class PlanExecuteModeTests(unittest.TestCase):
                 handoff_file = Path(env["OPENCODE_ORCHESTRATOR_HANDOFF_FILE"])
                 turn = len(calls)
                 if turn == 1:
+                    on_ev = kwargs.get("on_event")
+                    if callable(on_ev):
+                        on_ev(
+                            "metrics",
+                            {
+                                "input_tokens": 100,
+                                "output_tokens": 20,
+                                "total_tokens": 120,
+                                "context_tokens": 4100,
+                                "peak_context_tokens": 4100,
+                                "turns": 2,
+                            },
+                        )
                     handoff_file.write_text(
                         json.dumps({"action": "execute", "plan": "1. Edit a.py\n2. Run tests"}),
                         encoding="utf-8",
@@ -625,17 +639,64 @@ class PlanExecuteModeTests(unittest.TestCase):
                         "exit_code": 0,
                         "duration_s": 1.2,
                         "opencode_session_id": "ses_shared_1",
-                        "metrics": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120, "turns": 2},
+                        "metrics": {
+                            "input_tokens": 100,
+                            "output_tokens": 20,
+                            "total_tokens": 120,
+                            "context_tokens": 4100,
+                            "peak_context_tokens": 4100,
+                            "prefill_tokens": 100,
+                            "prefill_s": 0.5,
+                            "prefill_tok_s": 200.0,
+                            "decode_tokens": 20,
+                            "decode_s": 0.5,
+                            "decode_tok_s": 40.0,
+                            "turns": 2,
+                        },
                         "output": "Plan created.",
                     }
                 if turn == 2:
+                    on_ev = kwargs.get("on_event")
+                    if callable(on_ev):
+                        on_ev(
+                            "metrics",
+                            {
+                                "input_tokens": 90,
+                                "output_tokens": 25,
+                                "total_tokens": 115,
+                                "context_tokens": 7800,
+                                "peak_context_tokens": 7800,
+                                "turns": 1,
+                            },
+                        )
+                    mid_store = sessions_mod.SessionStore(db_path)
+                    try:
+                        mid_snap = mid_store.snapshot()
+                        mid_row = next(r for r in mid_snap["active"] if r["tool"] == "orchestrate")
+                        if isinstance(mid_row.get("metrics"), dict):
+                            mid_execute_metrics.append(dict(mid_row["metrics"]))
+                    finally:
+                        mid_store.close()
                     # Executor ends without writing handoff -> triggers auto-review back to planner.
                     return {
                         "ok": True,
                         "exit_code": 0,
                         "duration_s": 2.3,
                         "opencode_session_id": "ses_shared_1",
-                        "metrics": {"input_tokens": 200, "output_tokens": 50, "total_tokens": 250, "turns": 3},
+                        "metrics": {
+                            "input_tokens": 200,
+                            "output_tokens": 50,
+                            "total_tokens": 250,
+                            "context_tokens": 9500,
+                            "peak_context_tokens": 9500,
+                            "prefill_tokens": 200,
+                            "prefill_s": 0.1,
+                            "prefill_tok_s": 2000.0,
+                            "decode_tokens": 50,
+                            "decode_s": 0.25,
+                            "decode_tok_s": 200.0,
+                            "turns": 3,
+                        },
                         "output": "Edits done.",
                     }
                 return {
@@ -643,7 +704,20 @@ class PlanExecuteModeTests(unittest.TestCase):
                     "exit_code": 0,
                     "duration_s": 0.9,
                     "opencode_session_id": "ses_shared_1",
-                    "metrics": {"input_tokens": 80, "output_tokens": 15, "total_tokens": 95, "turns": 1},
+                    "metrics": {
+                        "input_tokens": 80,
+                        "output_tokens": 15,
+                        "total_tokens": 95,
+                        "context_tokens": 5200,
+                        "peak_context_tokens": 5200,
+                        "prefill_tokens": 80,
+                        "prefill_s": 0.3,
+                        "prefill_tok_s": 266.7,
+                        "decode_tokens": 15,
+                        "decode_s": 0.5,
+                        "decode_tok_s": 30.0,
+                        "turns": 1,
+                    },
                     "output": "Verified and complete.",
                 }
 
@@ -696,11 +770,55 @@ class PlanExecuteModeTests(unittest.TestCase):
                 snap = check_store.snapshot()
                 row = next(r for r in snap["recent"] if r["tool"] == "orchestrate")
                 self.assertEqual(row["status"], "completed")
+                self.assertEqual(row["mode"], "plan-execute")
+                m = row["metrics"]
+                self.assertEqual(m["turns"], 6)
+                self.assertEqual(m["total_tokens"], 465)
+                self.assertEqual(m["context_tokens"], 5200)
+                self.assertEqual(m["peak_context_tokens"], 9500)
+                pe = m["plan_execute"]
+                self.assertEqual(pe["active_phase"], "finished")
+                self.assertEqual(pe["handoffs"], 2)
+                self.assertEqual(pe["planner"]["role"], "fast-primary")
+                self.assertEqual(pe["planner"]["endpoint"], "primary")
+                self.assertEqual(pe["planner"]["model"], "fast-model")
+                self.assertEqual(pe["planner"]["passes"], 2)
+                self.assertEqual(pe["planner"]["metrics"]["turns"], 3)
+                self.assertEqual(pe["planner"]["metrics"]["total_tokens"], 215)
+                self.assertEqual(pe["planner"]["metrics"]["context_tokens"], 5200)
+                self.assertEqual(pe["planner"]["metrics"]["prefill_tok_s"], 225.0)
+                self.assertEqual(pe["planner"]["metrics"]["decode_tok_s"], 35.0)
+                self.assertEqual(pe["executor"]["role"], "gpu-coder")
+                self.assertEqual(pe["executor"]["endpoint"], "gpu-box")
+                self.assertEqual(pe["executor"]["model"], "coder-model")
+                self.assertEqual(pe["executor"]["passes"], 1)
+                self.assertEqual(pe["executor"]["metrics"]["turns"], 3)
+                self.assertEqual(pe["executor"]["metrics"]["total_tokens"], 250)
+                self.assertEqual(pe["executor"]["metrics"]["context_tokens"], 9500)
+                self.assertEqual(pe["executor"]["metrics"]["prefill_tok_s"], 2000.0)
+                self.assertEqual(pe["executor"]["metrics"]["decode_tok_s"], 200.0)
+                self.assertEqual(m["prefill_tok_s"], 422.2)
+                self.assertEqual(m["decode_tok_s"], 68.0)
+
+                events = check_store.list_events(row["session_id"], limit=200)
+                # Metrics snapshots update sessions.metrics_json directly without bloating session_events.
+                self.assertFalse(any(ev["event_type"] == "metrics" for ev in events))
+                # Verify live mid-pass metrics during execute pass preserved prior Planner tokens and updated Executor live.
+                self.assertEqual(len(mid_execute_metrics), 1)
+                exec_mid = mid_execute_metrics[0]
+                self.assertEqual(exec_mid["plan_execute"]["active_phase"], "execute")
+                self.assertEqual(exec_mid["plan_execute"]["executor"]["metrics"]["turns"], 1)
+                self.assertEqual(exec_mid["plan_execute"]["planner"]["metrics"]["total_tokens"], 120)
+                self.assertEqual(exec_mid["plan_execute"]["executor"]["metrics"]["total_tokens"], 115)
+                self.assertEqual(exec_mid["plan_execute"]["executor"]["metrics"]["context_tokens"], 7800)
+                self.assertEqual(exec_mid["turns"], 3)
+                self.assertEqual(exec_mid["total_tokens"], 235)
+
                 full = check_store.get(row["session_id"])
                 assert full is not None
                 self.assertIn("Plan-Execute Telemetry", full["output_text"])
                 self.assertIn("ses_shared_1", full["output_text"])
-                self.assertIn("Handoffs: 2/16", full["output_text"])
+                self.assertIn("Handoffs: 2 (unlimited)", full["output_text"])
                 self.assertIn("total=215", full["output_text"])
                 self.assertIn("total=465", full["output_text"])
             finally:
@@ -1092,6 +1210,286 @@ class MaxStepsEnforcementTests(unittest.TestCase):
             self.assertEqual(pe_calls[1]["role"].max_steps, 2)  # type: ignore[union-attr]
             self.assertEqual(pe_calls[0]["opencode_extra_config"]["agent"]["plan"]["steps"], 5)  # type: ignore[index]
             self.assertEqual(pe_calls[1]["opencode_extra_config"]["agent"]["build"]["steps"], 2)  # type: ignore[index]
+
+    def test_plan_execute_interrupted_handoff_and_checkpoint_steps_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "pe_int.db"
+            cfg_path = tmp_path / "config.json"
+            cfg_path.write_text(json.dumps(_make_multi_host_raw(db_path)), encoding="utf-8")
+            fake_plugin = tmp_path / "orchestrator.js"
+            fake_plugin.write_text("// mock plugin\n", encoding="utf-8")
+
+            orig_prewarm = orch_mod.prewarm_model
+            orig_run = orch_mod.run_worker_backend
+            calls: list[dict[str, object]] = []
+
+            def _fake_prewarm(_ep: object, _model: str, _timeout: int) -> tuple[bool, str]:
+                return True, "ok"
+
+            def _fake_interrupt_handoffs(**kwargs: object) -> dict[str, object]:
+                calls.append(kwargs)
+                env = kwargs["extra_env"]
+                assert isinstance(env, dict)
+                self.assertEqual(env["OPENCODE_ORCHESTRATOR_MAX_EXECUTOR_STEPS"], "10")
+                hf = Path(env["OPENCODE_ORCHESTRATOR_HANDOFF_FILE"])
+                if len(calls) == 1:
+                    hf.write_text(json.dumps({"action": "execute", "plan": "Do X"}), encoding="utf-8")
+                    return {
+                        "ok": False,
+                        "exit_code": 1,
+                        "duration_s": 0.1,
+                        "opencode_session_id": "ses_int",
+                        "metrics": {"turns": 1, "tool_calls": 1, "total_tokens": 50},
+                        "output": "interrupted after exit_plan_mode",
+                    }
+                if len(calls) == 2:
+                    hf.write_text(json.dumps({"action": "plan", "reason": "checkpoint"}), encoding="utf-8")
+                    return {
+                        "ok": False,
+                        "exit_code": 1,
+                        "duration_s": 0.1,
+                        "opencode_session_id": "ses_int",
+                        "metrics": {"turns": 2, "tool_calls": 3, "total_tokens": 80},
+                        "output": "interrupted at checkpoint",
+                    }
+                return {
+                    "ok": True,
+                    "exit_code": 0,
+                    "duration_s": 0.1,
+                    "opencode_session_id": "ses_int",
+                    "metrics": {"turns": 1, "tool_calls": 0, "total_tokens": 40},
+                    "output": "final summary",
+                }
+
+            orch_mod.prewarm_model = _fake_prewarm  # type: ignore[assignment]
+            orch_mod.run_worker_backend = _fake_interrupt_handoffs  # type: ignore[assignment]
+            try:
+                with _EnvPatch({"LOCAL_AI_ORCHESTRATOR_DEPTH": None}):
+                    rc = orch_mod.main(
+                        [
+                            "--config",
+                            str(cfg_path),
+                            "--mode",
+                            "plan-execute",
+                            "--orchestrator",
+                            "fast-primary",
+                            "--executor",
+                            "gpu-coder",
+                            "--checkpoint-steps",
+                            "10",
+                            "--plugin-path",
+                            str(fake_plugin),
+                            "--dir",
+                            tmp,
+                            "--no-wake",
+                            "Interrupt handoff test",
+                        ]
+                    )
+            finally:
+                orch_mod.prewarm_model = orig_prewarm
+                orch_mod.run_worker_backend = orig_run
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(calls), 3)
+            self.assertIn("[Phase: EXECUTE | Handoff 1]", str(calls[1]["prompt"]))
+            self.assertIn("[Phase: PLAN (Review) | Handoff 2]", str(calls[2]["prompt"]))
+
+            # Without a handoff file, ok=False still fails cleanly.
+            def _fake_real_failure(**_kwargs: object) -> dict[str, object]:
+                return {
+                    "ok": False,
+                    "exit_code": 1,
+                    "duration_s": 0.1,
+                    "opencode_session_id": "ses_fail",
+                    "metrics": {"turns": 1, "tool_calls": 0, "total_tokens": 10},
+                    "output": "boom",
+                }
+
+            orch_mod.prewarm_model = _fake_prewarm  # type: ignore[assignment]
+            orch_mod.run_worker_backend = _fake_real_failure  # type: ignore[assignment]
+            try:
+                with _EnvPatch({"LOCAL_AI_ORCHESTRATOR_DEPTH": None}):
+                    rc_fail = orch_mod.main(
+                        [
+                            "--config",
+                            str(cfg_path),
+                            "--mode",
+                            "plan-execute",
+                            "--orchestrator",
+                            "fast-primary",
+                            "--executor",
+                            "gpu-coder",
+                            "--plugin-path",
+                            str(fake_plugin),
+                            "--dir",
+                            tmp,
+                            "--no-wake",
+                            "Failure test",
+                        ]
+                    )
+            finally:
+                orch_mod.prewarm_model = orig_prewarm
+                orch_mod.run_worker_backend = orig_run
+
+            self.assertEqual(rc_fail, 1)
+
+    def test_bundled_plugin_discovery_and_xdg_global_detection(self) -> None:
+        bundled = (REPO_ROOT / "plugins" / "opencode-orchestrator" / "orchestrator.js").resolve()
+        self.assertTrue(bundled.is_file())
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home_dir = tmp_path / "home"
+            xdg_dir = tmp_path / "xdg"
+            home_dir.mkdir()
+            xdg_dir.mkdir()
+
+            # 1. Falls back cleanly to bundled plugin inside this repo.
+            with _EnvPatch(
+                {
+                    "HOME": str(home_dir),
+                    "XDG_CONFIG_HOME": str(xdg_dir),
+                    "LOCAL_AI_OPENCODE_ORCHESTRATOR_PLUGIN": None,
+                    "LOCAL_AI_BUNDLED_OPENCODE_ORCHESTRATOR_PLUGIN": None,
+                }
+            ):
+                found = orch_mod._discover_orchestrator_plugin(None)
+                self.assertEqual(found, bundled)
+                self.assertFalse(orch_mod._is_under_global_opencode_plugins(bundled))
+
+            # 2. Installed global XDG plugin takes precedence over bundled env/path and skips duplicate injection.
+            global_plugin = xdg_dir / "opencode" / "plugins" / "orchestrator.js"
+            global_plugin.parent.mkdir(parents=True)
+            global_plugin.write_text("// global plugin\n", encoding="utf-8")
+            with _EnvPatch(
+                {
+                    "HOME": str(home_dir),
+                    "XDG_CONFIG_HOME": str(xdg_dir),
+                    "LOCAL_AI_OPENCODE_ORCHESTRATOR_PLUGIN": None,
+                    "LOCAL_AI_BUNDLED_OPENCODE_ORCHATOR_FALLBACK": None,
+                    "LOCAL_AI_BUNDLED_OPENCODE_ORCHESTRATOR_PLUGIN": str(bundled),
+                }
+            ):
+                found_global = orch_mod._discover_orchestrator_plugin(None)
+                self.assertEqual(found_global, global_plugin.resolve())
+                self.assertTrue(orch_mod._is_under_global_opencode_plugins(global_plugin))
+
+            # 3. Explicit LOCAL_AI_OPENCODE_ORCHESTRATOR_PLUGIN overrides global.
+            override_plugin = tmp_path / "custom.js"
+            override_plugin.write_text("// custom plugin\n", encoding="utf-8")
+            with _EnvPatch(
+                {
+                    "HOME": str(home_dir),
+                    "XDG_CONFIG_HOME": str(xdg_dir),
+                    "LOCAL_AI_OPENCODE_ORCHESTRATOR_PLUGIN": str(override_plugin),
+                }
+            ):
+                self.assertEqual(orch_mod._discover_orchestrator_plugin(None), override_plugin.resolve())
+
+    def test_install_script_customizes_opencode_orchestrator(self) -> None:
+        install_sh = REPO_ROOT / "scripts" / "install.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home_dir = tmp_path / "home"
+            xdg_dir = tmp_path / "xdg"
+            gemini_dir = tmp_path / "gemini"
+            bin_dir = tmp_path / "bin"
+            home_dir.mkdir()
+            (xdg_dir / "local-ai-orchestrator").mkdir(parents=True)
+            cfg_file = xdg_dir / "local-ai-orchestrator" / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "endpoints": {
+                            "primary": {"url": "http://127.0.0.1:8080", "api": "openai"},
+                            "gpu-box": {"url": "http://192.0.2.50:8080", "api": "openai"},
+                        },
+                        "roles": {
+                            "planner": {
+                                "endpoint": "primary",
+                                "model": "planner-model",
+                                "mode": "read-only",
+                                "default_effort": "medium",
+                            },
+                            "coder": {
+                                "endpoint": "gpu-box",
+                                "model": "coder-model",
+                                "mode": "edit",
+                                "default_effort": "high",
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "HOME": str(home_dir),
+                "XDG_CONFIG_HOME": str(xdg_dir),
+                "GEMINI_CONFIG_DIR": str(gemini_dir),
+                "LOCAL_AI_BIN_DIR": str(bin_dir),
+                "LOCAL_AI_CONFIG": str(cfg_file),
+            }
+
+            # 1. Install using --planner-role / --executor-role resolved from config.json.
+            proc = subprocess.run(
+                [
+                    "bash",
+                    str(install_sh),
+                    "--planner-role",
+                    "planner",
+                    "--executor-role",
+                    "coder",
+                    "--max-executor-steps",
+                    "20",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
+            plugin_dst = xdg_dir / "opencode" / "plugins" / "orchestrator.js"
+            orch_cfg_dst = xdg_dir / "opencode" / "orchestrator.json"
+            self.assertTrue(plugin_dst.is_file() and not plugin_dst.is_symlink())
+            self.assertTrue(orch_cfg_dst.is_file() and not orch_cfg_dst.is_symlink())
+            data = json.loads(orch_cfg_dst.read_text(encoding="utf-8"))
+            self.assertEqual(data["planner"], "primary/planner-model#medium")
+            self.assertEqual(data["executor"], "gpu-box/coder-model#high")
+            self.assertEqual(data["maxExecutorSteps"], 20)
+
+            # 2. Explicit specs update existing orchestrator.json cleanly.
+            proc2 = subprocess.run(
+                [
+                    "bash",
+                    str(install_sh),
+                    "--planner",
+                    "primary/p2#low",
+                    "--executor",
+                    "gpu-box/e2#high",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc2.returncode, 0, msg=proc2.stderr + "\n" + proc2.stdout)
+            data2 = json.loads(orch_cfg_dst.read_text(encoding="utf-8"))
+            self.assertEqual(data2["planner"], "primary/p2#low")
+            self.assertEqual(data2["executor"], "gpu-box/e2#high")
+            self.assertEqual(data2["maxExecutorSteps"], 20)
+
+            # 3. Zero-arg re-install preserves existing orchestrator.json.
+            proc3 = subprocess.run(
+                ["bash", str(install_sh)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc3.returncode, 0, msg=proc3.stderr + "\n" + proc3.stdout)
+            data3 = json.loads(orch_cfg_dst.read_text(encoding="utf-8"))
+            self.assertEqual(data3["planner"], "primary/p2#low")
 
 
 if __name__ == "__main__":

@@ -271,16 +271,29 @@ class StreamingAndRetentionTests(unittest.TestCase):
                     phase="running",
                 )
                 for i in range(10):
+                    store.append_event(sid, "metrics", {"turns": i + 1, "total_tokens": (i + 1) * 100})
                     store.append_event(sid, "text", {"text": f"{i}-" + ("x" * 700)})
                 store.finish(sid, ok=True, exit_code=0, duration_s=1.0, output="done")
 
                 sess = store.get(sid)
                 assert sess is not None
                 self.assertTrue(sess["events_truncated"])
+                self.assertEqual(sess["metrics"]["turns"], 10)
+                self.assertEqual(sess["metrics"]["total_tokens"], 1000)
                 events = store.list_events(sid)
                 ev_types = [e["event_type"] for e in events]
+                self.assertNotIn("metrics", ev_types)
                 self.assertIn("truncated", ev_types)
                 self.assertEqual(ev_types[-1], "phase")
+                # Rolling ring-buffer trims oldest chunks while keeping latest live chunks.
+                text_vals = [e["payload"]["text"] for e in events if e["event_type"] == "text"]
+                self.assertTrue(any(t.startswith("9-") for t in text_vals))
+                self.assertFalse(any(t.startswith("0-") for t in text_vals))
+
+                # after_seq=0 returns latest events in ascending seq order.
+                tail_events = store.list_events(sid, after_seq=0, limit=3)
+                self.assertEqual(len(tail_events), 3)
+                self.assertEqual(tail_events, events[-3:])
 
                 # Add 12 more finished sessions so the first one is evicted and its events are pruned.
                 for idx in range(12):
@@ -640,6 +653,10 @@ class LocalAndHubDashboardTests(unittest.TestCase):
                         time.sleep(0.05)
                     self.assertTrue(bench_done, "Expected dashboard background benchmark to complete")
 
+                    st_bc_idle, body_bc_idle = _http_call(f"{fix.url}/api/v1/benchmark/cancel", method="POST")
+                    self.assertEqual(st_bc_idle, 409)
+                    self.assertFalse(json.loads(body_bc_idle)["ok"])
+
                     # 3-level lineage: agy caller -> 2 orchestrators -> leaf workers & waves
                     orch1_sid, _ = app.store.register(
                         tool="orchestrate",
@@ -901,6 +918,8 @@ class LocalAndHubDashboardTests(unittest.TestCase):
                 ov = json.loads(body_ov)
                 self.assertEqual(ov["mode"], "hub")
                 self.assertFalse(ov["capabilities"]["can_cancel"])
+                st_bc_hub, _ = _http_call(f"{hub.url}/api/v1/benchmark/cancel", method="POST")
+                self.assertEqual(st_bc_hub, 403)
                 self.assertIn("ws-full", ov["hosts"])
                 self.assertIn("ws-meta", ov["hosts"])
                 self.assertIn("ws-full", ov["endpoints"]["shared-gpu"]["sources"])
@@ -1328,9 +1347,503 @@ class TelemetryAndInspectorTests(unittest.TestCase):
                         "queue-inflight-count",
                         "data-qgroup",
                         "No active work queued.",
+                        ".transcript > *",
+                        "flex: 0 0 auto;",
+                        "isPlanExecuteSession",
+                        "renderPlanExecuteAgentCard",
+                        "pe-agents-strip",
+                        "pe-insp-grid",
+                        "ev-handoff",
+                        "formatTokRate",
+                        "renderSpeedSummary",
+                        "speed-chip",
                     ):
                         self.assertIn(needle, html)
                     self.assertNotIn("expandedFinishedQueues", html)
+
+                    # Verify plan-execute session surfaces executor role in overview['roles'].
+                    pe_metrics = {
+                        "turns": 4,
+                        "total_tokens": 500,
+                        "plan_execute": {
+                            "active_phase": "execute",
+                            "handoffs": 1,
+                            "max_handoffs": 16,
+                            "planner": {"role": "worker", "endpoint": "ep", "model": "demo", "passes": 1, "metrics": {"turns": 2, "total_tokens": 200}},
+                            "executor": {"role": "remote-exec-only", "endpoint": "gpu", "model": "qwen", "passes": 1, "metrics": {"turns": 2, "total_tokens": 300}},
+                        },
+                    }
+                    app.store.upsert_remote_batch(
+                        {
+                            "host_id": "remote-pe",
+                            "sessions": [
+                                {
+                                    "session_id": "pe-role-test-1",
+                                    "tool": "orchestrate",
+                                    "role": "worker",
+                                    "mode": "plan-execute",
+                                    "endpoint": "ep",
+                                    "model": "demo",
+                                    "backend": "opencode",
+                                    "effort": "medium",
+                                    "cwd": tmp,
+                                    "prompt_preview": "Plan execute check",
+                                    "status": "completed",
+                                    "phase": "finished",
+                                    "started_at": "2026-12-20T00:00:00Z",
+                                    "metrics": pe_metrics,
+                                }
+                            ],
+                        }
+                    )
+                    ov_pe = json.loads(urllib.request.urlopen(f"{fx.url}/api/v1/overview", timeout=5).read().decode("utf-8"))
+                    self.assertIn("remote-exec-only", ov_pe["roles"])
+            finally:
+                app.close()
+
+    def test_opencode_db_speed_query_and_pi_live_speed_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            oc_db = tmp_path / "opencode.db"
+            conn = sqlite3.connect(str(oc_db))
+            conn.execute(
+                "CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT)"
+            )
+            msgs = [
+                # Prior agent message before min_created_ms (must be excluded when filtered)
+                (
+                    "m0",
+                    "ses_s1",
+                    1,
+                    1000,
+                    json.dumps(
+                        {
+                            "agent": "plan",
+                            "finish": "stop",
+                            "time": {"created": 1000, "firstToken": 2000, "streamed": 3000, "completed": 3100},
+                            "tokens": {"input": 5000, "output": 100, "reasoning": 0, "cache": {"read": 0}},
+                        }
+                    ),
+                ),
+                # Build turn 1: prefill=1000 tok / 0.5s, decode=200+50=250 tok / 1.0s (completed=9000 due to 7s tool call excluded!)
+                (
+                    "m1",
+                    "ses_s1",
+                    2,
+                    5000,
+                    json.dumps(
+                        {
+                            "agent": "build",
+                            "finish": "tool-calls",
+                            "time": {"created": 5000, "firstToken": 5500, "streamed": 6500, "completed": 13500},
+                            "tokens": {"input": 1000, "output": 200, "reasoning": 50, "cache": {"read": 2000}},
+                        }
+                    ),
+                ),
+                # Build turn 2: prefill=500 tok / 0.5s, decode=150 tok / 1.0s
+                (
+                    "m2",
+                    "ses_s1",
+                    3,
+                    14000,
+                    json.dumps(
+                        {
+                            "agent": "build",
+                            "finish": "stop",
+                            "time": {"created": 14000, "firstToken": 14500, "streamed": 15500, "completed": 15505},
+                            "tokens": {"input": 500, "output": 150, "reasoning": 0, "cache": {"read": 3250}},
+                        }
+                    ),
+                ),
+            ]
+            for mid, sid, seq, tc, raw_d in msgs:
+                conn.execute(
+                    "INSERT INTO session_message VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
+                    (mid, sid, seq, tc, tc, raw_d),
+                )
+            conn.commit()
+            conn.close()
+
+            orig_env = os.environ.get("LOCAL_AI_OPENCODE_DB")
+            os.environ["LOCAL_AI_OPENCODE_DB"] = str(oc_db)
+            try:
+                spd = runner_mod._query_opencode_db_speed_metrics("ses_s1", min_created_ms=4000, agent_filter="build")
+            finally:
+                if orig_env is None:
+                    os.environ.pop("LOCAL_AI_OPENCODE_DB", None)
+                else:
+                    os.environ["LOCAL_AI_OPENCODE_DB"] = orig_env
+
+            self.assertIsNotNone(spd)
+            assert spd is not None
+            # Build aggregate: prefill 1500 / 1.0s = 1500.0; decode 400 / 2.0s = 200.0 (excludes 7s tool wait!)
+            self.assertEqual(spd["prefill_tokens"], 1500)
+            self.assertEqual(spd["prefill_s"], 1.0)
+            self.assertEqual(spd["prefill_tok_s"], 1500.0)
+            self.assertEqual(spd["decode_tokens"], 400)
+            self.assertEqual(spd["decode_s"], 2.0)
+            self.assertEqual(spd["decode_tok_s"], 200.0)
+
+            # Pi live stream observer + _run_managed_subprocess preserves live prefill/decode rates.
+            pi_script = tmp_path / "fake_pi_speed.py"
+            pi_script.write_text(
+                "\n".join(
+                    [
+                        "import json, sys, time",
+                        "print(json.dumps({'type': 'message_start', 'message': {'role': 'assistant'}}), flush=True)",
+                        "time.sleep(0.06)",
+                        "print(json.dumps({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'hello '}}), flush=True)",
+                        "time.sleep(0.06)",
+                        "print(json.dumps({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'world'}}), flush=True)",
+                        "print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'hello world'}], 'usage': {'input': 60, 'output': 12, 'totalTokens': 72}}}), flush=True)",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            res_pi = runner_mod._run_managed_subprocess(
+                runner_name="pi",
+                cmd=[sys.executable, str(pi_script)],
+                cwd=tmp_path,
+                env=runner_mod._clean_subprocess_env(),
+                timeout_seconds=10,
+                max_output_chars=4000,
+                parser=runner_mod._parse_pi_jsonl,
+                role_name="pi-worker",
+                line_observer_factory=lambda on_step: runner_mod._PiStreamObserver(None, on_step_progress=on_step),
+            )
+            self.assertTrue(res_pi["ok"])
+            self.assertGreater(float(res_pi["metrics"]["prefill_tok_s"] or 0), 0.0)
+            self.assertGreater(float(res_pi["metrics"]["decode_tok_s"] or 0), 0.0)
+            self.assertEqual(res_pi["metrics"]["prefill_tokens"], 60)
+            self.assertEqual(res_pi["metrics"]["decode_tokens"], 12)
+
+    def test_dashboard_benchmark_cancel_endpoints_and_ui(self) -> None:
+        from local_ai_dashboard_ui import DASHBOARD_HTML
+
+        for needle in (
+            "benchmark-cancel-btn",
+            "cancelBenchmark",
+            "/api/v1/benchmark/cancel",
+            "bench cancelled",
+        ):
+            self.assertIn(needle, DASHBOARD_HTML)
+
+        stop_ep = threading.Event()
+
+        class SlowMockEndpoint(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                body = json.dumps({"data": [{"id": "slow-model"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:  # noqa: N802
+                raw_len = int(self.headers.get("Content-Length") or "0")
+                if raw_len:
+                    self.rfile.read(raw_len)
+                stop_ep.wait(4.0)
+                if stop_ep.is_set():
+                    return
+                body = json.dumps(
+                    {
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+                    }
+                ).encode("utf-8")
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        ep_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowMockEndpoint)
+        ep_port = ep_srv.server_address[1]
+        ep_thread = threading.Thread(target=ep_srv.serve_forever, daemon=True)
+        ep_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                db_path = Path(tmp) / "bench-dash-cancel.db"
+                cfg_path = Path(tmp) / "cfg.json"
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "state_db": str(db_path),
+                            "dashboard": {"host_id": "local-ws"},
+                            "endpoints": {"ep": {"url": f"http://127.0.0.1:{ep_port}", "api": "openai"}},
+                            "roles": {"worker": {"endpoint": "ep", "model": "slow-model", "mode": "edit"}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                app = dash_mod.DashboardApp(mode="local", config_path=cfg_path, db_path=db_path)
+                with _DashboardFixture(app) as fx:
+                    st_start, _ = _http_call(
+                        f"{fx.url}/api/v1/benchmark",
+                        method="POST",
+                        body={"mode": "api", "wake": False},
+                    )
+                    self.assertEqual(st_start, 202)
+
+                    saw_running = False
+                    dl = time.monotonic() + 2.0
+                    while time.monotonic() < dl:
+                        _, ov_raw = _http_call(f"{fx.url}/api/v1/overview")
+                        if json.loads(ov_raw).get("benchmark_running"):
+                            saw_running = True
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(saw_running)
+
+                    st_can, body_can = _http_call(f"{fx.url}/api/v1/benchmark/cancel", method="POST")
+                    self.assertEqual(st_can, 200)
+                    self.assertTrue(json.loads(body_can)["cancelling"])
+
+                    cancelled_done = False
+                    dl2 = time.monotonic() + 2.0
+                    while time.monotonic() < dl2:
+                        _, ov_raw = _http_call(f"{fx.url}/api/v1/overview")
+                        ov = json.loads(ov_raw)
+                        if not ov["benchmark_running"] and ov.get("last_benchmark") is not None:
+                            self.assertFalse(ov["benchmark_cancelling"])
+                            self.assertTrue(ov["last_benchmark"]["cancelled"])
+                            self.assertFalse(ov["last_benchmark"]["ok"])
+                            cancelled_done = True
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(cancelled_done, "Expected dashboard benchmark to stop promptly on cancel")
+        finally:
+            stop_ep.set()
+            ep_srv.shutdown()
+            ep_srv.server_close()
+            ep_thread.join(timeout=5)
+
+    def test_inspector_scroll_containment_ui(self) -> None:
+        from local_ai_dashboard_ui import DASHBOARD_HTML
+
+        for needle in (
+            "height: calc(100vh - 86px);",
+            "overscroll-behavior: contain;",
+            "max-height: 34vh;",
+            "min-height: 0;",
+            "const prevScrollTop = container.scrollTop;",
+            "container.scrollTop = prevScrollTop;",
+            'el("inspector").addEventListener("wheel"',
+            "{ passive: false }",
+            "e.preventDefault();",
+            "normalizeWheelDelta",
+            "canScrollInDirection",
+        ):
+            self.assertIn(needle, DASHBOARD_HTML)
+
+    def test_dashboard_context_benchmark_options_and_matrix_ui(self) -> None:
+        from local_ai_dashboard_ui import DASHBOARD_HTML
+
+        for needle in (
+            "bench-config-panel",
+            "bench-results-wrap",
+            "bench-run-btn",
+            "benchmark-progress-label",
+            "renderBenchmarkMatrix",
+            "context_sizes",
+            "bench-preset-btn",
+            "persisted_benchmarks",
+            "benchmark-results-btn",
+            "bench-results-modal",
+            "openBenchmarkResultsModal",
+            "closeBenchmarkResultsModal",
+            "bench-res-role",
+        ):
+            self.assertIn(needle, DASHBOARD_HTML)
+
+        class ContextMockEndpoint(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                body = json.dumps({"data": [{"id": "ctx-model"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:  # noqa: N802
+                raw_len = int(self.headers.get("Content-Length") or "0")
+                req = json.loads(self.rfile.read(raw_len).decode("utf-8")) if raw_len else {}
+                msgs = req.get("messages") or []
+                ptok = max(40, len(str(msgs[-1].get("content") or "")) // 4) if msgs else 40
+                body = json.dumps(
+                    {
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "def f(): pass"}}],
+                        "usage": {"prompt_tokens": ptok, "completion_tokens": 60, "total_tokens": ptok + 60},
+                        "timings": {
+                            "prompt_n": ptok,
+                            "prompt_ms": 100.0,
+                            "prompt_per_second": float(ptok) / 0.1,
+                            "predicted_n": 60,
+                            "predicted_ms": 300.0,
+                            "predicted_per_second": 200.0,
+                        },
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        ep_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ContextMockEndpoint)
+        ep_port = ep_srv.server_address[1]
+        ep_thread = threading.Thread(target=ep_srv.serve_forever, daemon=True)
+        ep_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                db_path = Path(tmp) / "ctx-dash.db"
+                cfg_path = Path(tmp) / "cfg.json"
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "state_db": str(db_path),
+                            "dashboard": {"host_id": "local-ws"},
+                            "endpoints": {"ep": {"url": f"http://127.0.0.1:{ep_port}", "api": "openai"}},
+                            "roles": {"worker": {"endpoint": "ep", "model": "ctx-model", "mode": "edit"}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                app = dash_mod.DashboardApp(mode="local", config_path=cfg_path, db_path=db_path)
+                with _DashboardFixture(app) as fx:
+                    st_start, _ = _http_call(
+                        f"{fx.url}/api/v1/benchmark",
+                        method="POST",
+                        body={
+                            "mode": "api",
+                            "context_sizes": [0, 1024],
+                            "cache_bust": True,
+                            "wake": False,
+                        },
+                    )
+                    self.assertEqual(st_start, 202)
+                    done = False
+                    dl = time.monotonic() + 5.0
+                    while time.monotonic() < dl:
+                        _, ov_raw = _http_call(f"{fx.url}/api/v1/overview")
+                        ov = json.loads(ov_raw)
+                        if not ov["benchmark_running"] and ov.get("last_benchmark") is not None:
+                            lb = ov["last_benchmark"]
+                            self.assertTrue(lb["ok"])
+                            self.assertEqual(lb["context_sizes"], [0, 1024])
+                            curve = lb["results"][0]["context_curve"]
+                            self.assertEqual([pt["target_context_tokens"] for pt in curve], [0, 1024])
+                            self.assertAlmostEqual(curve[1]["per_slot_tok_s"], 200.0, places=1)
+                            self.assertGreater(curve[1]["prefill_tok_s"], 0)
+                            persisted = ov.get("persisted_benchmarks") or []
+                            self.assertEqual([pt["target_context_tokens"] for pt in persisted], [0, 1024])
+                            done = True
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(done)
+        finally:
+            ep_srv.shutdown()
+            ep_srv.server_close()
+            ep_thread.join(timeout=5)
+
+    def test_local_dashboard_hides_removed_roles_but_restores_saved_data_when_readded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hide-removed.db"
+            cfg_path = Path(tmp) / "cfg.json"
+            full_roles = {
+                "keep-role": {"endpoint": "ep", "model": "keep-model", "mode": "edit"},
+                "temp-role": {"endpoint": "ep", "model": "temp-model", "mode": "edit"},
+            }
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "state_db": str(db_path),
+                        "endpoints": {"ep": {"url": "http://127.0.0.1:19999", "api": "openai"}},
+                        "roles": full_roles,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            app = dash_mod.DashboardApp(mode="local", config_path=cfg_path, db_path=db_path, probe_ttl_seconds=60.0)
+            try:
+                cfg_initial = cfg_mod.load_config(cfg_path)
+                for r_name in ("keep-role", "temp-role"):
+                    r_obj, ep_obj, _ = cfg_initial.get_role(r_name)
+                    assert r_obj is not None and ep_obj is not None
+                    sid, _ = app.store.register(
+                        tool="run_worker",
+                        role=r_obj,
+                        endpoint=ep_obj,
+                        backend="opencode",
+                        cwd=tmp,
+                        prompt=f"Task for {r_name}",
+                        effort="medium",
+                    )
+                    app.store.finish(
+                        sid,
+                        ok=True,
+                        exit_code=0,
+                        duration_s=15.0,
+                        output="ok",
+                        metrics={"output_tokens": 1500, "total_tokens": 2000},
+                    )
+                    app.store.record_role_benchmark(
+                        role=r_name,
+                        endpoint=ep_obj.name,
+                        model=r_obj.model,
+                        active_slots=1,
+                        context_tokens=0,
+                        prompt_tokens=64,
+                        duration_s=18.0,
+                        decode_tok_s=120.0,
+                    )
+
+                ov1 = app.build_overview(force_probe=True)
+                self.assertEqual([r["role"] for r in ov1["worker_roles"]], ["keep-role", "temp-role"])
+                self.assertEqual({b["role"] for b in ov1["persisted_benchmarks"]}, {"keep-role", "temp-role"})
+
+                # Remove temp-role from config.json
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "state_db": str(db_path),
+                            "endpoints": {"ep": {"url": "http://127.0.0.1:19999", "api": "openai"}},
+                            "roles": {"keep-role": full_roles["keep-role"]},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                ov2 = app.build_overview(force_probe=True)
+                self.assertEqual([r["role"] for r in ov2["worker_roles"]], ["keep-role"])
+                self.assertEqual({b["role"] for b in ov2["persisted_benchmarks"]}, {"keep-role"})
+
+                # Re-add temp-role to config.json and verify historical stats & baselines come back
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "state_db": str(db_path),
+                            "endpoints": {"ep": {"url": "http://127.0.0.1:19999", "api": "openai"}},
+                            "roles": full_roles,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                ov3 = app.build_overview(force_probe=True)
+                self.assertEqual({r["role"] for r in ov3["worker_roles"]}, {"keep-role", "temp-role"})
+                temp_entry = next(r for r in ov3["worker_roles"] if r["role"] == "temp-role")
+                self.assertFalse(temp_entry["cold_start"])
+                self.assertGreater(temp_entry["samples"], 0)
+                self.assertEqual({b["role"] for b in ov3["persisted_benchmarks"]}, {"keep-role", "temp-role"})
             finally:
                 app.close()
 

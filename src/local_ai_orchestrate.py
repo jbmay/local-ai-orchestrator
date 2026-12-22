@@ -45,8 +45,11 @@ from local_ai_wake import ensure_endpoint_awake
 
 HANDOFF_EXECUTE_SENTINEL = "<!-- opencode-orchestrator:handoff:execute -->"
 HANDOFF_PLAN_SENTINEL = "<!-- opencode-orchestrator:handoff:plan -->"
-_DEFAULT_PLUGIN_FALLBACK = Path(
-    "/home/jbmay/github-personal/nixos-flake/opencode-orchestrator/orchestrator.js"
+_BUNDLED_PLUGIN_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "plugins"
+    / "opencode-orchestrator"
+    / "orchestrator.js"
 )
 
 
@@ -240,6 +243,12 @@ def _build_partial_handoff_report(
     return "\n\n".join(sections)
 
 
+def _global_opencode_plugins_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "opencode" / "plugins"
+
+
 def _discover_orchestrator_plugin(explicit: Path | None) -> Path | None:
     candidates: list[Path] = []
     if explicit is not None:
@@ -247,8 +256,11 @@ def _discover_orchestrator_plugin(explicit: Path | None) -> Path | None:
     env_path = os.environ.get("LOCAL_AI_OPENCODE_ORCHESTRATOR_PLUGIN", "").strip()
     if env_path:
         candidates.append(Path(env_path).expanduser())
-    candidates.append(Path.home() / ".config" / "opencode" / "plugins" / "orchestrator.js")
-    candidates.append(_DEFAULT_PLUGIN_FALLBACK)
+    candidates.append(_global_opencode_plugins_dir() / "orchestrator.js")
+    bundled_env = os.environ.get("LOCAL_AI_BUNDLED_OPENCODE_ORCHESTRATOR_PLUGIN", "").strip()
+    if bundled_env:
+        candidates.append(Path(bundled_env).expanduser())
+    candidates.append(_BUNDLED_PLUGIN_PATH)
     for cand in candidates:
         if cand.is_file():
             return cand.resolve()
@@ -257,7 +269,7 @@ def _discover_orchestrator_plugin(explicit: Path | None) -> Path | None:
 
 def _is_under_global_opencode_plugins(plugin_path: Path) -> bool:
     try:
-        global_dir = (Path.home() / ".config" / "opencode" / "plugins").resolve()
+        global_dir = _global_opencode_plugins_dir().resolve()
         resolved = plugin_path.resolve()
         if global_dir in resolved.parents:
             return True
@@ -273,7 +285,7 @@ def _is_under_global_opencode_plugins(plugin_path: Path) -> bool:
         return False
 
 
-def _merge_token_metrics(target: dict[str, int | None], incoming: dict[str, Any] | None) -> None:
+def _merge_token_metrics(target: dict[str, Any], incoming: dict[str, Any] | None) -> None:
     if not isinstance(incoming, dict):
         return
     for key in (
@@ -284,6 +296,11 @@ def _merge_token_metrics(target: dict[str, int | None], incoming: dict[str, Any]
         "total_tokens",
         "turns",
         "tool_calls",
+        "tool_errors",
+        "tool_denied",
+        "compactions",
+        "prefill_tokens",
+        "decode_tokens",
     ):
         val = incoming.get(key)
         if val is None or isinstance(val, bool):
@@ -295,8 +312,54 @@ def _merge_token_metrics(target: dict[str, int | None], incoming: dict[str, Any]
         prev = target.get(key)
         target[key] = (prev + num) if isinstance(prev, int) else num
 
+    for tok_key, dur_key, rate_key in (
+        ("prefill_tokens", "prefill_s", "prefill_tok_s"),
+        ("decode_tokens", "decode_s", "decode_tok_s"),
+    ):
+        dur_val = incoming.get(dur_key)
+        if dur_val is not None and not isinstance(dur_val, bool):
+            try:
+                dur_f = float(dur_val)
+            except (TypeError, ValueError):
+                dur_f = None
+            if dur_f is not None and dur_f > 0:
+                prev_f = target.get(dur_key)
+                base_f = float(prev_f) if isinstance(prev_f, (int, float)) else 0.0
+                target[dur_key] = round(base_f + dur_f, 3)
 
-def _empty_token_metrics() -> dict[str, int | None]:
+        t_tok = target.get(tok_key)
+        t_dur = target.get(dur_key)
+        if isinstance(t_tok, int) and t_tok > 0 and isinstance(t_dur, (int, float)) and t_dur > 0:
+            target[rate_key] = round(float(t_tok) / float(t_dur), 1)
+        elif target.get(rate_key) is None and incoming.get(rate_key) is not None and not isinstance(incoming.get(rate_key), bool):
+            try:
+                target[rate_key] = round(float(incoming[rate_key]), 1)
+            except (TypeError, ValueError):
+                pass
+
+    ctx_val = incoming.get("context_tokens")
+    if ctx_val is not None and not isinstance(ctx_val, bool):
+        try:
+            ctx_num = int(ctx_val)
+        except (TypeError, ValueError):
+            ctx_num = None
+        if ctx_num is not None:
+            target["context_tokens"] = ctx_num
+            prev_peak = target.get("peak_context_tokens")
+            target["peak_context_tokens"] = max(prev_peak, ctx_num) if isinstance(prev_peak, int) else ctx_num
+
+    peak_val = incoming.get("peak_context_tokens")
+    if peak_val is not None and not isinstance(peak_val, bool):
+        try:
+            peak_num = int(peak_val)
+        except (TypeError, ValueError):
+            peak_num = None
+        if peak_num is not None:
+            prev_peak = target.get("peak_context_tokens")
+            target["peak_context_tokens"] = max(prev_peak, peak_num) if isinstance(prev_peak, int) else peak_num
+
+
+def _empty_token_metrics() -> dict[str, Any]:
     return {
         "input_tokens": None,
         "output_tokens": None,
@@ -305,7 +368,67 @@ def _empty_token_metrics() -> dict[str, int | None]:
         "total_tokens": None,
         "turns": None,
         "tool_calls": None,
+        "tool_errors": 0,
+        "tool_denied": 0,
+        "context_tokens": None,
+        "peak_context_tokens": None,
+        "compactions": 0,
+        "prefill_tokens": None,
+        "prefill_s": None,
+        "prefill_tok_s": None,
+        "decode_tokens": None,
+        "decode_s": None,
+        "decode_tok_s": None,
     }
+
+
+def _build_plan_execute_metrics_snapshot(
+    *,
+    planner_role: RoleConfig,
+    planner_ep: EndpointConfig,
+    planner_effort: str,
+    executor_role: RoleConfig,
+    executor_ep: EndpointConfig,
+    executor_effort: str,
+    planner_metrics: dict[str, int | None],
+    executor_metrics: dict[str, int | None],
+    combined_metrics: dict[str, int | None],
+    active_phase: str,
+    handoffs: int,
+    max_handoffs: int,
+    planner_passes: int,
+    executor_passes: int,
+    opencode_session_id: str | None,
+) -> dict[str, Any]:
+    """Assemble combined metrics plus per-agent Planner/Executor telemetry for UI and storage."""
+    payload: dict[str, Any] = dict(combined_metrics)
+    payload["plan_execute"] = {
+        "active_phase": active_phase,
+        "handoffs": handoffs,
+        "max_handoffs": max_handoffs,
+        "planner_passes": planner_passes,
+        "executor_passes": executor_passes,
+        "opencode_session_id": opencode_session_id,
+        "planner": {
+            "role": planner_role.name,
+            "endpoint": planner_ep.name,
+            "model": planner_role.model,
+            "effort": planner_effort,
+            "context_window": planner_role.context_window,
+            "passes": planner_passes,
+            "metrics": dict(planner_metrics),
+        },
+        "executor": {
+            "role": executor_role.name,
+            "endpoint": executor_ep.name,
+            "model": executor_role.model,
+            "effort": executor_effort,
+            "context_window": executor_role.context_window,
+            "passes": executor_passes,
+            "metrics": dict(executor_metrics),
+        },
+    }
+    return payload
 
 
 def _fmt_metric_int(value: int | None) -> str:
@@ -326,11 +449,12 @@ def _build_plan_execute_telemetry(
     planner_passes: int,
     executor_passes: int,
 ) -> str:
+    handoff_summary = f"{handoffs}/{max_handoffs}" if max_handoffs > 0 else f"{handoffs} (unlimited)"
     return "\n".join(
         [
             "### Plan-Execute Telemetry",
             f"- OpenCode Session: `{opencode_session_id or 'n/a'}`",
-            f"- Handoffs: {handoffs}/{max_handoffs} (planner passes={planner_passes}, executor passes={executor_passes})",
+            f"- Handoffs: {handoff_summary} (planner passes={planner_passes}, executor passes={executor_passes})",
             f"- Duration: {duration_s:.2f}s",
             (
                 f"- Planner (`{planner_role.name}` / `{planner_role.model_spec}`): "
@@ -431,7 +555,8 @@ def run_plan_execute_mode(
     planner_effort = args.effort or planner_base.default_effort
     executor_effort = args.executor_effort or executor_base.default_effort
     max_steps = max(5, int(args.max_steps))
-    max_handoffs = max(1, int(args.max_handoffs))
+    max_handoffs = max(0, int(args.max_handoffs))
+    checkpoint_steps = max(0, int(getattr(args, "checkpoint_steps", 25)))
     auto_review = not bool(args.no_auto_review)
     timeout_seconds: int | None = int(args.timeout) if args.timeout and int(args.timeout) > 0 else None
 
@@ -447,6 +572,7 @@ def run_plan_execute_mode(
         opencode_agent="build",
         max_steps=max_steps,
     )
+    registered_role = replace(planner_role, mode="plan-execute")
 
     store = SessionStore(
         cfg.state_db,
@@ -458,7 +584,7 @@ def run_plan_execute_mode(
     started_mono = time.monotonic()
     session_id, handle = store.register(
         tool="orchestrate",
-        role=planner_role,
+        role=registered_role,
         endpoint=planner_ep,
         backend=backend,
         cwd=cwd,
@@ -470,6 +596,44 @@ def run_plan_execute_mode(
         project=orch_project,
     )
     finished = False
+
+    planner_metrics = _empty_token_metrics()
+    executor_metrics = _empty_token_metrics()
+    combined_metrics = _empty_token_metrics()
+    planner_passes = 0
+    executor_passes = 0
+    handoffs = 0
+    phase = "plan"
+    opencode_session_id: str | None = None
+
+    def _snapshot(
+        *,
+        p_metrics: dict[str, int | None] | None = None,
+        e_metrics: dict[str, int | None] | None = None,
+        c_metrics: dict[str, int | None] | None = None,
+        active_phase: str | None = None,
+        p_passes: int | None = None,
+        e_passes: int | None = None,
+    ) -> dict[str, Any]:
+        return _build_plan_execute_metrics_snapshot(
+            planner_role=planner_role,
+            planner_ep=planner_ep,
+            planner_effort=planner_effort,
+            executor_role=executor_role,
+            executor_ep=executor_ep,
+            executor_effort=executor_effort,
+            planner_metrics=p_metrics if p_metrics is not None else planner_metrics,
+            executor_metrics=e_metrics if e_metrics is not None else executor_metrics,
+            combined_metrics=c_metrics if c_metrics is not None else combined_metrics,
+            active_phase=active_phase if active_phase is not None else phase,
+            handoffs=handoffs,
+            max_handoffs=max_handoffs,
+            planner_passes=p_passes if p_passes is not None else planner_passes,
+            executor_passes=e_passes if e_passes is not None else executor_passes,
+            opencode_session_id=opencode_session_id,
+        )
+
+    store.append_event(session_id, "metrics", _snapshot(active_phase="plan"))
 
     def _on_sigterm(_signum: int, _frame: object) -> None:
         store.cancel(session_id, cascade=True)
@@ -504,6 +668,7 @@ def run_plan_execute_mode(
                         exit_code=1,
                         duration_s=round(time.monotonic() - started_mono, 2),
                         output=msg_warm,
+                        metrics=_snapshot(active_phase="finished"),
                     )
                     finished = True
                     print(msg_warm, file=sys.stderr)
@@ -529,7 +694,7 @@ def run_plan_execute_mode(
             (
                 f"Planner: `{planner_role.name}` (`{planner_role.model_spec}#{planner_effort}`) | "
                 f"Executor: `{executor_role.name}` (`{executor_role.model_spec}#{executor_effort}`) | "
-                f"Max handoffs: {max_handoffs} | Auto-review: {'on' if auto_review else 'off'}.\n"
+                f"Max handoffs: {max_handoffs if max_handoffs > 0 else 'unlimited'} | Auto-review: {'on' if auto_review else 'off'}.\n"
                 "Do NOT spawn subagents. Use `exit_plan_mode({ plan })` from Planner to hand off to Executor, "
                 "and `enter_plan_mode({ reason, summary })` from Executor to return control to Planner."
             ),
@@ -545,14 +710,6 @@ def run_plan_execute_mode(
             initial_parts.append(f"Decisions file path: `{decisions_file}`")
         current_prompt = "\n\n".join(initial_parts)
 
-        planner_metrics = _empty_token_metrics()
-        executor_metrics = _empty_token_metrics()
-        combined_metrics = _empty_token_metrics()
-        planner_passes = 0
-        executor_passes = 0
-        handoffs = 0
-        phase = "plan"
-        opencode_session_id: str | None = None
         last_output = ""
         final_ok = True
         final_exit_code = 0
@@ -617,6 +774,15 @@ def run_plan_execute_mode(
                     },
                 }
                 store.update_phase(session_id, f"running:{phase}")
+                store.append_event(
+                    session_id,
+                    "metrics",
+                    _snapshot(
+                        active_phase=phase,
+                        p_passes=planner_passes + (1 if phase == "plan" else 0),
+                        e_passes=executor_passes + (1 if phase == "execute" else 0),
+                    ),
+                )
 
                 turn_env = {
                     "LOCAL_AI_ORCHESTRATOR_DEPTH": "1",
@@ -636,7 +802,33 @@ def run_plan_execute_mode(
                     "OPENCODE_ORCHESTRATOR_EXECUTOR_AGENT": "build",
                     "OPENCODE_ORCHESTRATOR_AUTO_REVIEW": "1" if auto_review else "0",
                     "OPENCODE_ORCHESTRATOR_MAX_HANDOFFS": str(max_handoffs),
+                    "OPENCODE_ORCHESTRATOR_MAX_EXECUTOR_STEPS": str(checkpoint_steps),
                 }
+
+                def _on_pass_event(et: str, pl: dict[str, Any]) -> None:
+                    if et == "metrics" and isinstance(pl, dict):
+                        live_p = dict(planner_metrics)
+                        live_e = dict(executor_metrics)
+                        live_c = dict(combined_metrics)
+                        if phase == "plan":
+                            _merge_token_metrics(live_p, pl)
+                        else:
+                            _merge_token_metrics(live_e, pl)
+                        _merge_token_metrics(live_c, pl)
+                        store.append_event(
+                            session_id,
+                            "metrics",
+                            _snapshot(
+                                p_metrics=live_p,
+                                e_metrics=live_e,
+                                c_metrics=live_c,
+                                active_phase=phase,
+                                p_passes=planner_passes + (1 if phase == "plan" else 0),
+                                e_passes=executor_passes + (1 if phase == "execute" else 0),
+                            ),
+                        )
+                        return
+                    store.append_event(session_id, et, pl)
 
                 result = run_worker_backend(
                     backend=backend,
@@ -650,7 +842,7 @@ def run_plan_execute_mode(
                     provider_timeout_seconds=cfg.provider_timeout_seconds,
                     cancel_event=handle.cancel_event,
                     on_process_start=lambda pid, cb, s=session_id: store.attach_process(s, pid, cb),
-                    on_event=lambda et, pl, s=session_id: store.append_event(s, et, pl),
+                    on_event=_on_pass_event,
                     extra_env=turn_env,
                     opencode_extra_config=pass_overlay,
                     raw_prompt=True,
@@ -668,35 +860,35 @@ def run_plan_execute_mode(
                     executor_passes += 1
                     _merge_token_metrics(executor_metrics, result.get("metrics"))
                 _merge_token_metrics(combined_metrics, result.get("metrics"))
+                store.append_event(session_id, "metrics", _snapshot(active_phase=phase))
 
                 last_output = str(result.get("output") or "")
                 exit_code = int(result.get("exit_code", 1))
                 was_cancelled = bool(result.get("cancelled", False))
                 was_step_limit = bool(result.get("step_limit_reached", False)) or exit_code == 125
 
-                if exit_code == 124 or was_cancelled or was_step_limit or not result.get("ok"):
+                if exit_code == 124 or was_cancelled or was_step_limit:
                     final_ok = False
                     final_exit_code = exit_code or 1
-                    if exit_code == 124 or was_cancelled or was_step_limit:
-                        reason = (
-                            "cancelled"
-                            if was_cancelled
-                            else (
-                                f"reached max_steps limit ({max_steps})"
-                                if was_step_limit
-                                else f"timed out after {timeout_seconds}s"
-                            )
+                    reason = (
+                        "cancelled"
+                        if was_cancelled
+                        else (
+                            f"reached max_steps limit ({max_steps})"
+                            if was_step_limit
+                            else f"timed out after {timeout_seconds}s"
                         )
-                        last_output = _build_partial_handoff_report(
-                            store,
-                            session_id,
-                            cwd,
-                            last_output,
-                            [],
-                            checkpoint_file,
-                            decisions_file,
-                            reason,
-                        )
+                    )
+                    last_output = _build_partial_handoff_report(
+                        store,
+                        session_id,
+                        cwd,
+                        last_output,
+                        [],
+                        checkpoint_file,
+                        decisions_file,
+                        reason,
+                    )
                     break
 
                 handoff_data: dict[str, Any] | None = None
@@ -710,42 +902,61 @@ def run_plan_execute_mode(
 
                 if handoff_data is not None:
                     action = str(handoff_data.get("action") or "").strip().lower()
-                    if action == "execute" and handoffs < max_handoffs:
-                        handoffs += 1
-                        phase = "execute"
-                        plan_text = str(handoff_data.get("plan") or "").strip()
-                        current_prompt = (
-                            f"{HANDOFF_EXECUTE_SENTINEL}\n\n"
-                            "Execute the following approved plan carefully. Edit files and run verification commands as needed, "
-                            "then call `enter_plan_mode` if you hit a blocker or finish a milestone needing review.\n\n"
-                            f"{plan_text}"
-                        )
-                        continue
-                    if action == "plan" and handoffs < max_handoffs:
-                        handoffs += 1
-                        phase = "plan"
-                        reason = str(handoff_data.get("reason") or "Executor requested review.").strip()
-                        summary = str(handoff_data.get("summary") or "").strip()
-                        parts = [
-                            HANDOFF_PLAN_SENTINEL,
-                            "",
-                            f"The Executor handed control back to the Planner ({reason}).",
-                        ]
-                        if summary:
-                            parts.append(f"\nSummary:\n{summary}")
-                        parts.append(
-                            "\nInspect the repository state and verification results. Either call `exit_plan_mode` "
-                            "with a follow-up plan or present the final summary without calling `exit_plan_mode`."
-                        )
-                        current_prompt = "\n".join(parts)
-                        continue
+                    can_handoff = max_handoffs == 0 or handoffs < max_handoffs
+                    if action == "execute":
+                        if can_handoff:
+                            handoffs += 1
+                            handoff_tag = f"{handoffs}/{max_handoffs}" if max_handoffs > 0 else f"{handoffs}"
+                            phase = "execute"
+                            plan_text = str(handoff_data.get("plan") or "").strip()
+                            current_prompt = (
+                                f"{HANDOFF_EXECUTE_SENTINEL}\n"
+                                f"[Phase: EXECUTE | Handoff {handoff_tag}]\n\n"
+                                "Execute the following approved plan carefully. Edit files and run verification commands as needed, "
+                                "then call `enter_plan_mode` if you hit a blocker or finish a milestone needing review.\n\n"
+                                f"{plan_text}"
+                            )
+                            continue
+                        final_ok = True
+                        final_exit_code = 0
+                        break
+                    if action == "plan":
+                        if can_handoff:
+                            handoffs += 1
+                            handoff_tag = f"{handoffs}/{max_handoffs}" if max_handoffs > 0 else f"{handoffs}"
+                            phase = "plan"
+                            reason = str(handoff_data.get("reason") or "Executor requested review.").strip()
+                            summary = str(handoff_data.get("summary") or "").strip()
+                            parts = [
+                                HANDOFF_PLAN_SENTINEL,
+                                f"[Phase: PLAN (Review) | Handoff {handoff_tag}]",
+                                "",
+                                f"The Executor handed control back to the Planner ({reason}).",
+                            ]
+                            if summary:
+                                parts.append(f"\nSummary:\n{summary}")
+                            parts.append(
+                                "\nInspect the repository state and verification results. Either call `exit_plan_mode` "
+                                "with a follow-up plan or present the final summary without calling `exit_plan_mode`."
+                            )
+                            current_prompt = "\n".join(parts)
+                            continue
+                        final_ok = True
+                        final_exit_code = 0
+                        break
+
+                if not result.get("ok"):
+                    final_ok = False
+                    final_exit_code = exit_code or 1
                     break
 
-                if phase == "execute" and auto_review and handoffs < max_handoffs:
+                if phase == "execute" and auto_review and (max_handoffs == 0 or handoffs < max_handoffs):
                     handoffs += 1
+                    handoff_tag = f"{handoffs}/{max_handoffs}" if max_handoffs > 0 else f"{handoffs}"
                     phase = "plan"
                     current_prompt = (
-                        f"{HANDOFF_PLAN_SENTINEL}\n\n"
+                        f"{HANDOFF_PLAN_SENTINEL}\n"
+                        f"[Phase: PLAN (Auto-Review) | Handoff {handoff_tag}]\n\n"
                         "The Executor turn finished without explicitly handing back. Review the repository state, diffs, "
                         "and test results. Either call `exit_plan_mode` with targeted fixes or present the final summary."
                     )
@@ -767,13 +978,14 @@ def run_plan_execute_mode(
             executor_passes=executor_passes,
         )
         final_output = f"{last_output}\n\n{telemetry}".strip()
+        final_metrics = _snapshot(active_phase="finished")
         store.finish(
             session_id,
             ok=final_ok,
             exit_code=final_exit_code,
             duration_s=duration_s,
             output=final_output,
-            metrics=combined_metrics,
+            metrics=final_metrics,
             cancelled=was_cancelled,
         )
         finished = True
@@ -801,6 +1013,7 @@ def run_plan_execute_mode(
                 exit_code=130,
                 duration_s=round(time.monotonic() - started_mono, 2),
                 output=report,
+                metrics=_snapshot(active_phase="finished"),
                 cancelled=True,
             )
             finished = True
@@ -814,6 +1027,7 @@ def run_plan_execute_mode(
                 exit_code=1,
                 duration_s=round(time.monotonic() - started_mono, 2),
                 output=f"Plan-execute orchestrator failed unexpectedly: {exc}",
+                metrics=_snapshot(active_phase="finished"),
             )
             finished = True
         raise
@@ -826,6 +1040,7 @@ def run_plan_execute_mode(
                 exit_code=1,
                 duration_s=round(time.monotonic() - started_mono, 2),
                 output="Plan-execute orchestrator aborted unexpectedly.",
+                metrics=_snapshot(active_phase="finished"),
             )
         store.close()
 
@@ -865,8 +1080,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--max-handoffs",
         type=int,
-        default=16,
-        help="Maximum planner<->executor handoffs in 'plan-execute' mode (default: 16).",
+        default=0,
+        help="Maximum planner<->executor handoffs in 'plan-execute' mode (0 = unlimited; default: 0).",
+    )
+    parser.add_argument(
+        "--checkpoint-steps",
+        type=int,
+        default=25,
+        help="Deterministic planner review checkpoint every N executor steps in 'plan-execute' mode (0 disables; default: 25).",
     )
     parser.add_argument(
         "--no-auto-review",

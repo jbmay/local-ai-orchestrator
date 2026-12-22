@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import socket
 import tempfile
+import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,11 +46,7 @@ def default_sdk_venv_path() -> Path:
         return Path(override).expanduser()
     xdg = os.environ.get("XDG_DATA_HOME", "").strip()
     base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "share"
-    preferred = base / "local-ai-orchestrator" / "sdk-venv"
-    legacy = base / "local-ai" / "sdk-venv"
-    if preferred.is_dir() or not legacy.is_dir():
-        return preferred
-    return legacy
+    return base / "local-ai-orchestrator" / "sdk-venv"
 
 
 def default_pi_scout_skill_path() -> Path:
@@ -160,33 +159,108 @@ def http_request_json(
     method: str = "GET",
     headers: dict[str, str] | None = None,
     body: dict[str, Any] | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[bool, int | None, Any, str | None]:
     req_headers = dict(headers or {})
     data: bytes | None = None
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/json")
-    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+
+    if cancel_event is None:
+        req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                try:
+                    return True, resp.status, json.loads(raw), None
+                except json.JSONDecodeError:
+                    return True, resp.status, raw, None
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            return False, exc.code, err_body, f"HTTP {exc.code}: {sanitize_output(err_body, 500)}"
+        except Exception as exc:  # noqa: BLE001
+            return False, None, None, str(exc)
+
+    if cancel_event.is_set():
+        return False, None, None, "Cancelled by user"
+
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or ""
+    port = parsed.port
+    path_with_query = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    if parsed.scheme == "https":
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(host, port, timeout=timeout)
+    elif parsed.scheme == "http":
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    else:
+        return False, None, None, f"Unsupported URL scheme: {parsed.scheme!r}"
+
+    done_ev = threading.Event()
+
+    def _watch_cancel() -> None:
+        while not done_ev.is_set():
+            if cancel_event.wait(timeout=0.05):
+                if done_ev.is_set():
+                    return
+                try:
+                    sock = getattr(conn, "sock", None)
+                    if sock is not None:
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+                    conn.close()
+                except OSError:
+                    pass
+                done_ev.wait(timeout=0.05)
+
+    watcher = threading.Thread(target=_watch_cancel, daemon=True)
+    watcher.start()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            try:
-                return True, resp.status, json.loads(raw), None
-            except json.JSONDecodeError:
-                return True, resp.status, raw, None
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
-        return False, exc.code, err_body, f"HTTP {exc.code}: {sanitize_output(err_body, 500)}"
+        conn.request(method, path_with_query, body=data, headers=req_headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        if cancel_event.is_set():
+            return False, None, None, "Cancelled by user"
+        if resp.status >= 400:
+            return False, resp.status, raw, f"HTTP {resp.status}: {sanitize_output(raw, 500)}"
+        try:
+            return True, resp.status, json.loads(raw), None
+        except json.JSONDecodeError:
+            return True, resp.status, raw, None
     except Exception as exc:  # noqa: BLE001
+        if cancel_event.is_set():
+            return False, None, None, "Cancelled by user"
         return False, None, None, str(exc)
+    finally:
+        done_ev.set()
+        try:
+            conn.close()
+        except OSError:
+            pass
+        watcher.join(timeout=0.5)
 
 
 def http_get_json(
     url: str,
     timeout: float,
     headers: dict[str, str] | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[bool, int | None, Any, str | None]:
-    return http_request_json(url, timeout=timeout, method="GET", headers=headers)
+    return http_request_json(
+        url,
+        timeout=timeout,
+        method="GET",
+        headers=headers,
+        cancel_event=cancel_event,
+    )
 
 
 @dataclass(frozen=True)
@@ -278,7 +352,7 @@ class DashboardConfig:
     metadata_only: bool = False
     push_interval_ms: int = 250
     heartbeat_seconds: int = 15
-    max_session_event_bytes: int = 2_097_152
+    max_session_event_bytes: int = 8_388_608
     max_finished_rows: int = 100
     listen_host: str = "127.0.0.1"
     listen_port: int = 8420
@@ -437,7 +511,7 @@ def _parse_dashboard(raw_dash: Any) -> DashboardConfig:
     push_interval_ms = max(50, min(5000, int(raw_map.get("push_interval_ms", 250))))
     heartbeat_seconds = max(5, min(120, int(raw_map.get("heartbeat_seconds", 15))))
     max_session_event_bytes = max(
-        65_536, min(20_971_520, int(raw_map.get("max_session_event_bytes", 2_097_152)))
+        65_536, min(67_108_864, int(raw_map.get("max_session_event_bytes", 8_388_608)))
     )
     max_finished_rows = max(10, min(5000, int(raw_map.get("max_finished_rows", 100))))
     listen_host = str(raw_map.get("listen_host") or "127.0.0.1").strip() or "127.0.0.1"

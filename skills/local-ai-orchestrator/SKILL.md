@@ -72,7 +72,7 @@ local-ai-wake status <endpoint>
 
 Custom wake mechanisms (e.g., `etherwake`, `wakeonlan`, `ipmitool`, Home Assistant) are also supported via `"wake": {"type": "command", "command": [...]}` in `config.json`.
 
-## 6. Handling Client Timeouts & Orphaned Sessions
+## 7. Handling Client Timeouts & Orphaned Sessions
 
 A client-side MCP timeout (`context deadline exceeded`) or disconnect does **not** terminate an already-running worker inside `local-ai-mcp`, and session state/outputs are persisted in SQLite (`~/.local/state/local-ai-orchestrator/sessions.db`). To recover work or stop a stuck session without spawning overlapping replacements:
 

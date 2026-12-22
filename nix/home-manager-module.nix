@@ -331,9 +331,6 @@ let
         inherit (m) name reasoning;
         tool_call = true;
         temperature = false;
-        interleaved = {
-          field = "reasoning_content";
-        };
         modalities = {
           input = [ "text" ];
           output = [ "text" ];
@@ -344,6 +341,9 @@ let
         };
       }
       // lib.optionalAttrs m.reasoning {
+        interleaved = {
+          field = "reasoning_content";
+        };
         variants = {
           low.reasoningEffort = "low";
           medium.reasoningEffort = "medium";
@@ -374,6 +374,43 @@ let
 
   piProvidersJson = pkgs.writeText "local-ai-orchestrator-pi-providers.json" (
     builtins.toJSON piProviders
+  );
+
+  resolveRoleModelSpec =
+    roleName:
+    let
+      role = cfg.roles.${roleName};
+      provName = if role.provider != null then role.provider else role.endpoint;
+    in
+    "${provName}/${role.model}#${role.default_effort}";
+
+  effectiveOrchestratorPlanner =
+    if cfg.opencodeOrchestrator.planner != null then
+      cfg.opencodeOrchestrator.planner
+    else if cfg.opencodeOrchestrator.plannerRole != null && builtins.hasAttr cfg.opencodeOrchestrator.plannerRole cfg.roles then
+      resolveRoleModelSpec cfg.opencodeOrchestrator.plannerRole
+    else
+      null;
+
+  effectiveOrchestratorExecutor =
+    if cfg.opencodeOrchestrator.executor != null then
+      cfg.opencodeOrchestrator.executor
+    else if cfg.opencodeOrchestrator.executorRole != null && builtins.hasAttr cfg.opencodeOrchestrator.executorRole cfg.roles then
+      resolveRoleModelSpec cfg.opencodeOrchestrator.executorRole
+    else
+      null;
+
+  opencodeOrchestratorDefaultsJson = builtins.toJSON (
+    stripNulls {
+      defaultEnabled = cfg.opencodeOrchestrator.defaultEnabled;
+      planner = effectiveOrchestratorPlanner;
+      executor = effectiveOrchestratorExecutor;
+      plannerAgent = cfg.opencodeOrchestrator.plannerAgent;
+      executorAgent = cfg.opencodeOrchestrator.executorAgent;
+      autoReview = cfg.opencodeOrchestrator.autoReview;
+      maxHandoffs = cfg.opencodeOrchestrator.maxHandoffs;
+      maxExecutorSteps = cfg.opencodeOrchestrator.maxExecutorSteps;
+    }
   );
 
   builtPackages = mkPackages pkgs {
@@ -514,7 +551,7 @@ in
       };
       maxSessionEventBytes = lib.mkOption {
         type = lib.types.int;
-        default = 2097152;
+        default = 8388608;
         description = "Maximum live transcript event bytes retained per session in SQLite.";
       };
       maxFinishedRows = lib.mkOption {
@@ -575,6 +612,73 @@ in
       description = "Manage ~/.config/opencode/opencode.json with providers derived from endpoints/roles.";
     };
 
+    opencodeOrchestrator = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Install the single-session Plan-Execute OpenCode orchestrator plugin (~/.config/opencode/plugins/orchestrator.js) when configureOpencode is enabled.";
+      };
+      defaultEnabled = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Whether /orchestrate Plan-Execute mode starts enabled automatically for new interactive OpenCode sessions.";
+      };
+      planner = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Explicit Planner model spec (provider/model[#variant]) written to orchestrator.json; overrides plannerRole if set.";
+      };
+      executor = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Explicit Executor model spec (provider/model[#variant]) written to orchestrator.json; overrides executorRole if set.";
+      };
+      plannerRole = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Configured role name in programs.local-ai-orchestrator.roles to resolve as the Planner model spec.";
+      };
+      executorRole = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Configured role name in programs.local-ai-orchestrator.roles to resolve as the Executor model spec.";
+      };
+      plannerAgent = lib.mkOption {
+        type = lib.types.str;
+        default = "plan";
+        description = "OpenCode agent name used during the Planner phase.";
+      };
+      executorAgent = lib.mkOption {
+        type = lib.types.str;
+        default = "build";
+        description = "OpenCode agent name used during the Executor phase.";
+      };
+      autoReview = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Automatically return control to the Planner for review when an Executor turn ends without enter_plan_mode.";
+      };
+      maxHandoffs = lib.mkOption {
+        type = lib.types.int;
+        default = 0;
+        description = "Maximum Planner<->Executor handoffs per request (0 = unlimited).";
+      };
+      maxExecutorSteps = lib.mkOption {
+        type = lib.types.int;
+        default = 25;
+        description = "Scheduled Planner review checkpoint interval in Executor steps (0 disables).";
+      };
+      manageConfig = lib.mkOption {
+        type = lib.types.enum [
+          "seed"
+          "force"
+          "none"
+        ];
+        default = "seed";
+        description = "How to manage ~/.config/opencode/orchestrator.json: 'seed' writes defaults only when missing (keeping '/orchestrate ... --save' writable), 'force' keeps it declarative, 'none' skips writing it.";
+      };
+    };
+
     configurePi = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -597,6 +701,21 @@ in
   config = lib.mkIf cfg.enable (
     lib.mkMerge [
       {
+        assertions = [
+          {
+            assertion =
+              cfg.opencodeOrchestrator.plannerRole == null
+              || builtins.hasAttr cfg.opencodeOrchestrator.plannerRole cfg.roles;
+            message = "programs.local-ai-orchestrator.opencodeOrchestrator.plannerRole ('${toString cfg.opencodeOrchestrator.plannerRole}') must reference a defined key in programs.local-ai-orchestrator.roles.";
+          }
+          {
+            assertion =
+              cfg.opencodeOrchestrator.executorRole == null
+              || builtins.hasAttr cfg.opencodeOrchestrator.executorRole cfg.roles;
+            message = "programs.local-ai-orchestrator.opencodeOrchestrator.executorRole ('${toString cfg.opencodeOrchestrator.executorRole}') must reference a defined key in programs.local-ai-orchestrator.roles.";
+          }
+        ];
+
         xdg.configFile."local-ai-orchestrator/config.json".text = builtins.toJSON configData;
       }
 
@@ -654,6 +773,54 @@ in
           "$schema" = "https://opencode.ai/config.json";
           provider = opencodeProviders;
         };
+      })
+
+      (lib.mkIf (cfg.configureOpencode && cfg.opencodeOrchestrator.enable) {
+        home.activation.localAiOrchestratorOpencodePlugin = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+          opencode_dir="''${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+          plugin_dir="$opencode_dir/plugins"
+          plugin_target="$plugin_dir/orchestrator.js"
+          plugin_src=${lib.escapeShellArg "${repoRoot}/plugins/opencode-orchestrator/orchestrator.js"}
+          cfg_target="$opencode_dir/orchestrator.json"
+          if [ -n "''${DRY_RUN:-}" ]; then
+            echo "Would install OpenCode orchestrator plugin to $plugin_target (manageConfig=${cfg.opencodeOrchestrator.manageConfig})"
+          else
+            (
+              ${pkgs.coreutils}/bin/mkdir -p "$plugin_dir"
+              if [ -L "$plugin_target" ] || [ ! -f "$plugin_target" ] || ! ${pkgs.diffutils}/bin/cmp -s "$plugin_src" "$plugin_target"; then
+                tmp=$(${pkgs.coreutils}/bin/mktemp "$plugin_target.XXXXXX")
+                trap '${pkgs.coreutils}/bin/rm -f "$tmp"' EXIT
+                ${pkgs.coreutils}/bin/cp "$plugin_src" "$tmp"
+                ${pkgs.coreutils}/bin/chmod 644 "$tmp"
+                ${pkgs.coreutils}/bin/mv "$tmp" "$plugin_target"
+              fi
+            )
+            ${lib.optionalString (cfg.opencodeOrchestrator.manageConfig == "seed") ''
+              if [ -L "$cfg_target" ] || [ ! -e "$cfg_target" ]; then
+                (
+                  ${pkgs.coreutils}/bin/mkdir -p "$opencode_dir"
+                  tmp=$(${pkgs.coreutils}/bin/mktemp "$cfg_target.XXXXXX")
+                  trap '${pkgs.coreutils}/bin/rm -f "$tmp"' EXIT
+                  printf '%s\n' ${lib.escapeShellArg opencodeOrchestratorDefaultsJson} > "$tmp"
+                  ${pkgs.coreutils}/bin/chmod 644 "$tmp"
+                  ${pkgs.coreutils}/bin/mv "$tmp" "$cfg_target"
+                )
+              fi
+            ''}
+            ${lib.optionalString (cfg.opencodeOrchestrator.manageConfig == "force") ''
+              (
+                ${pkgs.coreutils}/bin/mkdir -p "$opencode_dir"
+                tmp=$(${pkgs.coreutils}/bin/mktemp "$cfg_target.XXXXXX")
+                trap '${pkgs.coreutils}/bin/rm -f "$tmp"' EXIT
+                printf '%s\n' ${lib.escapeShellArg opencodeOrchestratorDefaultsJson} > "$tmp"
+                ${pkgs.coreutils}/bin/chmod 644 "$tmp"
+                if [ -L "$cfg_target" ] || [ ! -f "$cfg_target" ] || ! ${pkgs.diffutils}/bin/cmp -s "$tmp" "$cfg_target"; then
+                  ${pkgs.coreutils}/bin/mv "$tmp" "$cfg_target"
+                fi
+              )
+            ''}
+          fi
+        '';
       })
 
       (lib.mkIf cfg.configureAgy {

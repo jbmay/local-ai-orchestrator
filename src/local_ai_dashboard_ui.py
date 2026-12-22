@@ -41,6 +41,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .badge.run { color: var(--accent); border-color: rgba(88,166,255,0.45); background: rgba(88,166,255,0.12); }
   .badge.warn { color: var(--amber); border-color: rgba(210,153,34,0.45); background: rgba(210,153,34,0.12); }
   .badge.err { color: var(--red); border-color: rgba(248,81,73,0.45); background: rgba(248,81,73,0.12); }
+  .badge.pe { color: var(--cyan); border-color: rgba(57,197,207,0.45); background: rgba(57,197,207,0.14); }
   .badge.muted { color: var(--text-muted); }
   .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; background: currentColor; }
   .pulse { animation: pulse 1.6s infinite; }
@@ -81,6 +82,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .slot-chip.measured { border-color: rgba(63, 185, 80, 0.35); background: rgba(63, 185, 80, 0.08); }
   .slot-chip.estimated { border-style: dashed; color: var(--text-muted); }
   .slot-chip.active { border-color: var(--accent); border-style: solid; background: rgba(88, 166, 255, 0.14); color: var(--accent); }
+  .bench-config { border: 1px solid var(--border); border-radius: 8px; background: var(--bg-card); padding: 12px; margin-bottom: 12px; display: flex; flex-direction: column; gap: 10px; }
+  .bench-presets { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .bench-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 8px; }
+  .bench-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+  .bench-field label { font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .bench-checks { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; font-size: 12px; }
+  .bench-checks label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+  .bench-modal-overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.72); display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 45; overscroll-behavior: contain; }
+  .bench-modal { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 10px; width: min(1140px, 95vw); max-height: 88vh; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55); overscroll-behavior: contain; }
+  .bench-modal-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--bg-card); flex-shrink: 0; }
+  .bench-modal-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--bg-elev); flex-shrink: 0; }
+  .bench-modal-body { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 12px 12px; }
+  .bench-modal-body .roles-table thead th { position: sticky; top: 0; background: var(--bg-elev); z-index: 2; }
 
   .queue-card { border: 1px solid var(--border); border-radius: 8px; background: var(--bg-card); overflow: hidden; margin-bottom: 10px; }
   .queue-card:last-child { margin-bottom: 0; }
@@ -139,21 +153,32 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .wave-tasks .sess-row:last-child { border-bottom: none; }
   .sess-row:hover { background: var(--bg-hover); }
   .sess-row.selected { border-color: var(--accent); background: rgba(88, 166, 255, 0.08); }
+  .sess-row.plan-execute { border-color: rgba(57, 197, 207, 0.42); background: rgba(57, 197, 207, 0.025); }
+  .pe-agents-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 6px; margin-top: 2px; }
+  .pe-agent-pill { padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border); background: rgba(255,255,255,0.02); font-size: 11.5px; display: flex; flex-direction: column; gap: 2px; }
+  .pe-agent-pill.active { border-color: var(--cyan); background: rgba(57, 197, 207, 0.08); }
+  .pe-insp-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px; }
+  .speed-chip { display: inline-flex; align-items: center; gap: 6px; padding: 1px 7px; border-radius: 5px; border: 1px solid rgba(63, 185, 80, 0.30); background: rgba(63, 185, 80, 0.07); color: #7ee787; font-family: var(--mono); font-size: 11px; white-space: nowrap; }
+  .ev-handoff { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 10px; border-radius: 6px; border: 1px solid rgba(57, 197, 207, 0.35); background: rgba(57, 197, 207, 0.08); color: var(--cyan); font-family: var(--mono); font-size: 11.5px; }
   .sess-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
   .sess-id { font-family: var(--mono); font-size: 12px; font-weight: 600; }
   .sess-sub { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--text-muted); align-items: center; }
   .sess-prompt { font-size: 12px; color: #c9d1d9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 
-  .inspector-panel { position: sticky; top: 68px; max-height: calc(100vh - 86px); display: flex; flex-direction: column; }
-  .inspector-meta { padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--bg-card); font-size: 12px; display: flex; flex-direction: column; gap: 6px; }
-  .inspector-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 14px; border-bottom: 1px solid var(--border); background: var(--bg-elev); }
-  .transcript { padding: 12px 14px; overflow-y: auto; flex: 1 1 auto; min-height: 300px; max-height: calc(100vh - 280px); display: flex; flex-direction: column; gap: 8px; }
+  .inspector-panel { position: sticky; top: 68px; height: calc(100vh - 86px); max-height: calc(100vh - 86px); display: flex; flex-direction: column; overscroll-behavior: contain; }
+  .inspector-meta { flex-shrink: 0; padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--bg-card); font-size: 12px; display: flex; flex-direction: column; gap: 6px; max-height: 34vh; overflow-y: auto; overscroll-behavior: contain; }
+  .inspector-controls { flex-shrink: 0; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 14px; border-bottom: 1px solid var(--border); background: var(--bg-elev); }
+  .transcript { padding: 12px 14px; overflow-y: auto; flex: 1 1 auto; min-height: 0; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 8px; }
+  .transcript > * { flex: 0 0 auto; }
 
   .ev-text { white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 12.5px; background: rgba(255,255,255,0.02); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; margin: 0; }
   .ev-stderr { white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 12px; background: rgba(248,81,73,0.08); border: 1px solid rgba(248,81,73,0.35); color: #ffa198; border-radius: 6px; padding: 7px 10px; margin: 0; }
   .ev-phase { font-size: 11px; color: var(--text-muted); font-family: var(--mono); padding: 2px 0; }
-  details.ev-block { border: 1px solid var(--border); border-radius: 6px; background: var(--bg-card); overflow: hidden; }
+  details.ev-block { flex: 0 0 auto; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-card); overflow: hidden; }
   details.ev-block > summary { cursor: pointer; padding: 6px 10px; font-size: 12px; font-family: var(--mono); color: var(--text-muted); list-style: none; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  details.ev-block > summary::-webkit-details-marker { display: none; }
+  details.ev-block > summary::before { content: "▸"; flex: 0 0 auto; font-size: 11px; opacity: 0.8; }
+  details.ev-block[open] > summary::before { content: "▾"; }
   details.ev-block.thinking > summary { color: var(--purple); }
   details.ev-block.tool-call { border-color: rgba(88, 166, 255, 0.42); background: rgba(88, 166, 255, 0.04); }
   details.ev-block.tool-call > summary { color: var(--accent); background: rgba(88, 166, 255, 0.07); }
@@ -209,6 +234,26 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   </form>
 </div>
 
+<div id="bench-results-modal" class="bench-modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="bench-modal-title">
+  <div class="bench-modal">
+    <div class="bench-modal-head">
+      <div class="panel-title">
+        <span id="bench-modal-title">Benchmark Results Matrix</span>
+        <span id="bench-modal-meta" class="badge muted"></span>
+      </div>
+      <button id="bench-modal-close" type="button">Close</button>
+    </div>
+    <div class="bench-modal-filters">
+      <select id="bench-res-role"><option value="">All roles</option></select>
+      <select id="bench-res-ctx"><option value="">All contexts</option></select>
+      <select id="bench-res-slots"><option value="">All slots</option></select>
+      <input id="bench-res-search" type="search" placeholder="Search role / model..." style="min-width:170px;">
+      <span id="bench-res-count" class="muted mono" style="font-size:11.5px;margin-left:auto;"></span>
+    </div>
+    <div id="bench-results-wrap" class="bench-modal-body"></div>
+  </div>
+</div>
+
 <main id="main-layout" class="layout">
   <div class="stack">
     <section class="scope-bar">
@@ -237,11 +282,80 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="panel-title">Worker Profiles &amp; EFT Estimates <span id="roles-count" class="badge muted">0</span></div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <span class="muted mono" style="font-size:11px;">1-slot EWMA &middot; D(k) = D(1)&middot;(1 + c&middot;(k-1))&middot;weight</span>
+          <span id="benchmark-progress-label" class="badge run hidden"></span>
           <span id="benchmark-status" class="badge muted hidden"></span>
           <button id="benchmark-btn" class="primary hidden" type="button">Benchmark Roles</button>
+          <button id="benchmark-results-btn" class="hidden" type="button">Benchmark Results</button>
+          <button id="benchmark-cancel-btn" class="danger hidden" type="button">Cancel Benchmark</button>
         </div>
       </div>
       <div class="panel-body">
+        <div id="bench-config-panel" class="bench-config hidden">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span style="font-weight:600;font-size:13px;">Configure Role Benchmark</span>
+            <div class="bench-presets">
+              <span class="muted" style="font-size:11px;">Presets:</span>
+              <button type="button" class="bench-preset-btn" data-bench-preset="quick">Quick (short)</button>
+              <button type="button" class="bench-preset-btn" data-bench-preset="coding">Coding (0k / 8k / 32k)</button>
+              <button type="button" class="bench-preset-btn" data-bench-preset="long">Long Context (0k / 8k / 32k / 64k)</button>
+            </div>
+          </div>
+          <div>
+            <div class="scope-label" style="margin-bottom:4px;">Context Sizes (tokens)</div>
+            <div class="bench-checks">
+              <label><input type="checkbox" class="bench-ctx-cb" value="0" checked> short (0)</label>
+              <label><input type="checkbox" class="bench-ctx-cb" value="4096"> 4k</label>
+              <label><input type="checkbox" class="bench-ctx-cb" value="8192"> 8k</label>
+              <label><input type="checkbox" class="bench-ctx-cb" value="16384"> 16k</label>
+              <label><input type="checkbox" class="bench-ctx-cb" value="32768"> 32k</label>
+              <label><input type="checkbox" class="bench-ctx-cb" value="65536"> 64k</label>
+              <label><input type="checkbox" class="bench-ctx-cb" value="131072"> 128k</label>
+              <label><input type="checkbox" class="bench-ctx-cb" value="262144"> 256k</label>
+              <label><input type="checkbox" class="bench-ctx-cb" value="524288"> 512k</label>
+              <label><input type="checkbox" class="bench-ctx-cb" value="1048576"> 1M</label>
+              <input id="bench-ctx-custom" type="text" placeholder="custom e.g. 256k,512k,900000" style="min-width:190px;">
+            </div>
+          </div>
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+              <span class="scope-label">Target Roles</span>
+              <button type="button" id="bench-roles-all" style="padding:2px 7px;font-size:11px;">All</button>
+              <button type="button" id="bench-roles-none" style="padding:2px 7px;font-size:11px;">None</button>
+            </div>
+            <div id="bench-roles-checks" class="bench-checks"></div>
+          </div>
+          <div class="bench-grid">
+            <div class="bench-field">
+              <label for="bench-mode">Mode</label>
+              <select id="bench-mode">
+                <option value="api" selected>api (streaming /chat/completions)</option>
+                <option value="worker">worker (agent harness)</option>
+              </select>
+            </div>
+            <div class="bench-field">
+              <label for="bench-max-tokens">Max Output Tokens</label>
+              <input id="bench-max-tokens" type="number" min="64" max="2048" value="384">
+            </div>
+            <div class="bench-field">
+              <label for="bench-samples">Samples (k=1)</label>
+              <input id="bench-samples" type="number" min="1" max="5" value="1">
+            </div>
+            <div class="bench-field">
+              <label for="bench-timeout">Timeout (s)</label>
+              <input id="bench-timeout" type="number" min="30" max="3600" value="240">
+            </div>
+          </div>
+          <div class="bench-checks">
+            <label><input id="bench-concurrency" type="checkbox" checked> Sweep concurrency (k=1..max)</label>
+            <label><input id="bench-seed" type="checkbox" checked> Seed EFT stats</label>
+            <label><input id="bench-wake" type="checkbox" checked> Wake sleeping endpoints</label>
+            <label><input id="bench-cache-bust" type="checkbox" checked> Bust KV prefix cache</label>
+          </div>
+          <div style="display:flex;gap:8px;justify-content:flex-end;">
+            <button id="bench-close-btn" type="button">Close</button>
+            <button id="bench-run-btn" class="primary" type="button">Start Benchmark</button>
+          </div>
+        </div>
         <div id="worker-roles-wrap" class="roles-table-wrap"><div class="empty">Loading worker profiles...</div></div>
       </div>
     </section>
@@ -347,6 +461,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     collapsedActiveQueues: new Set(),
     scopeProject: qs.get("project") || "",
     scopeParent: qs.get("parent_session_id") || "",
+    benchRolesKey: "",
+    benchSelectedRoles: null,
   };
 
   const el = (id) => document.getElementById(id);
@@ -547,6 +663,28 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       out.push(`<span class="badge muted" style="color:var(--purple);border-color:rgba(188,140,255,0.45);" title="Context compactions during this session">compacted &times;${esc(compactions)}</span>`);
     }
     return out.join("");
+  }
+
+  function formatTokRate(rate) {
+    if (rate == null || Number.isNaN(Number(rate))) return "";
+    const r = Number(rate);
+    if (r <= 0) return "";
+    if (r >= 1000) return (r / 1000).toFixed(2).replace(/\.?0+$/, "") + "k t/s";
+    if (r >= 100) return Math.round(r) + " t/s";
+    return r.toFixed(1) + " t/s";
+  }
+
+  function renderSpeedSummary(m, asChip = false) {
+    if (!m || typeof m !== "object") return "";
+    const dec = formatTokRate(m.decode_tok_s);
+    const pref = formatTokRate(m.prefill_tok_s);
+    const parts = [];
+    if (dec) parts.push("dec " + dec);
+    if (pref) parts.push("prefill " + pref);
+    if (!parts.length) return "";
+    const text = parts.join(" · ");
+    if (!asChip) return text;
+    return `<span class="speed-chip" title="Observed model decode and prompt prefill throughput">${esc(text)}</span>`;
   }
 
   function renderWorkerRoles(ov) {
@@ -1100,12 +1238,59 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     return true;
   }
 
+  function isPlanExecuteSession(s) {
+    if (!s || typeof s !== "object") return false;
+    if (s.mode === "plan-execute") return true;
+    if (s.metrics && typeof s.metrics === "object" && s.metrics.plan_execute) return true;
+    if (s.phase === "running:plan" || s.phase === "running:execute") return true;
+    if (typeof s.output_preview === "string" && s.output_preview.includes("### Plan-Execute Telemetry")) return true;
+    return false;
+  }
+
+  function renderPlanExecuteAgentCard(label, agentInfo, isCurrentPhase, isSessionActive, compact) {
+    if (!agentInfo || typeof agentInfo !== "object") return "";
+    const m = (agentInfo.metrics && typeof agentInfo.metrics === "object") ? agentInfo.metrics : {};
+    const passes = Number(agentInfo.passes || 0);
+    const activeNow = Boolean(isCurrentPhase && isSessionActive);
+    const ctxInfo = formatContextSummary({ context_window: agentInfo.context_window, metrics: m });
+    const ctxPart = ctxInfo
+      ? (compact
+          ? `ctx=${ctxInfo.text}`
+          : `<span class="ctx-meter">ctx <span class="mono">${esc(ctxInfo.text)}</span>${ctxInfo.pct != null ? `<span class="ctx-bar-wrap"><span class="ctx-bar-fill ${ctxInfo.cls}" style="width:${Math.min(100, ctxInfo.pct)}%"></span></span>` : ""}${m.peak_context_tokens != null && Number(m.peak_context_tokens) > ctxInfo.ctx ? ` <span class="muted">(peak ${esc(formatCompactNum(m.peak_context_tokens))})</span>` : ""}</span>`)
+      : (agentInfo.context_window ? `<span class="muted">limit ${esc(formatCompactNum(agentInfo.context_window))}</span>` : "");
+    const cumSubs = [];
+    if (m.input_tokens != null) cumSubs.push("in:" + formatCompactNum(m.input_tokens));
+    if (m.output_tokens != null) cumSubs.push("out:" + formatCompactNum(m.output_tokens));
+    if (m.reasoning_tokens) cumSubs.push("think:" + formatCompactNum(m.reasoning_tokens));
+    if (m.cached_tokens) cumSubs.push("cache:" + formatCompactNum(m.cached_tokens));
+    const cumText = m.total_tokens != null
+      ? `cum=${formatCompactNum(m.total_tokens)}${cumSubs.length ? ` (${cumSubs.join(", ")})` : ""}`
+      : "cum=0";
+    const turnsText = `turns=${m.turns != null ? m.turns : 0}`;
+    const speedText = renderSpeedSummary(m, false);
+    return `
+      <div class="pe-agent-pill ${activeNow ? "active" : ""}">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span><b>${esc(label)}:</b> <span class="mono">${esc(agentInfo.role || "?")}</span>${activeNow ? ' <span class="badge pe" style="font-size:10px;padding:0 6px;"><span class="dot pulse"></span>active</span>' : ""}</span>
+          <span class="muted mono" style="font-size:11px;">${passes ? `${esc(passes)} pass${passes === 1 ? "" : "es"}` : "standby"}</span>
+        </div>
+        <div class="muted mono" style="font-size:11px;">${esc(agentInfo.endpoint || "")}/${esc(agentInfo.model || "")}${agentInfo.effort ? ` (${esc(agentInfo.effort)})` : ""}</div>
+        <div class="mono" style="font-size:11px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+          <span>${esc(turnsText)}</span>
+          ${ctxPart ? (compact ? `<span>${esc(ctxPart)}</span>` : ctxPart) : ""}
+          <span>${esc(cumText)}</span>
+          ${speedText ? `<span style="color:#7ee787;">${esc(speedText)}</span>` : ""}
+        </div>
+      </div>`;
+  }
+
   function matchesFilters(sess) {
     const host = el("f-host").value;
     const role = el("f-role").value;
     const backend = el("f-backend").value;
     const status = el("f-status").value;
     const q = el("f-search").value.trim().toLowerCase();
+    const pe = (sess.metrics && typeof sess.metrics === "object") ? sess.metrics.plan_execute : null;
     if (host && (sess.host_id || "") !== host) return false;
     if (state.scopeProject && (sess.project || "") !== state.scopeProject) return false;
     if (
@@ -1116,12 +1301,32 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     ) {
       return false;
     }
-    if (role && sess.role !== role) return false;
+    if (role) {
+      const pePlanner = pe && pe.planner ? pe.planner.role : "";
+      const peExec = pe && pe.executor ? pe.executor.role : "";
+      if (sess.role !== role && pePlanner !== role && peExec !== role) return false;
+    }
     if (backend && sess.backend !== backend) return false;
     if (status && sess.status !== status) return false;
     if (q) {
-      const hay = [sess.session_id, sess.role, sess.model, sess.prompt_preview, sess.cwd, sess.host_id, sess.task_id, sess.project, sess.parent_session_id, sess.root_session_id]
-        .filter(Boolean).join(" ").toLowerCase();
+      const hay = [
+        sess.session_id,
+        sess.role,
+        sess.model,
+        sess.prompt_preview,
+        sess.cwd,
+        sess.host_id,
+        sess.task_id,
+        sess.project,
+        sess.parent_session_id,
+        sess.root_session_id,
+        isPlanExecuteSession(sess) ? "plan-execute" : "",
+        pe && pe.planner ? pe.planner.role : "",
+        pe && pe.planner ? pe.planner.model : "",
+        pe && pe.executor ? pe.executor.role : "",
+        pe && pe.executor ? pe.executor.model : "",
+        pe && pe.executor ? pe.executor.endpoint : "",
+      ].filter(Boolean).join(" ").toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -1131,17 +1336,27 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     const isActive = sess.status === "running" || sess.status === "orphaned_running" || sess.status === "stale";
     const pulse = sess.status === "running" ? "pulse" : "";
     const selected = state.selectedId === sess.session_id ? "selected" : "";
+    const isPe = isPlanExecuteSession(sess);
+    const pe = (sess.metrics && typeof sess.metrics === "object") ? sess.metrics.plan_execute : null;
     const metricsStr = formatMetrics(sess.metrics, sess);
     const telemetryBadges = renderTelemetryBadges(sess.metrics);
     const cancelBtn = canCancel && (sess.status === "running" || sess.status === "orphaned_running")
       ? `<button class="danger cancel-btn" data-sid="${esc(sess.session_id)}">Cancel</button>`
       : "";
     const titleLabel = sess.task_id ? `${sess.task_id} (${sess.session_id})` : sess.session_id;
+    const handoffBadge = pe && Number(pe.handoffs || 0) > 0
+      ? `<span class="badge muted" title="Planner <-> Executor handoffs">${esc(pe.handoffs)} handoff${Number(pe.handoffs) === 1 ? "" : "s"}</span>`
+      : "";
+    const peAgentsHtml = pe
+      ? `<div class="pe-agents-strip">${renderPlanExecuteAgentCard("Planner", pe.planner, pe.active_phase === "plan", isActive, true)}${renderPlanExecuteAgentCard("Executor", pe.executor, pe.active_phase === "execute", isActive, true)}</div>`
+      : "";
     return `
-      <div class="sess-row ${selected}" data-sid="${esc(sess.session_id)}">
+      <div class="sess-row ${isPe ? "plan-execute" : ""} ${selected}" data-sid="${esc(sess.session_id)}">
         <div class="sess-top">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span class="badge ${statusBadgeClass(sess.status)}"><span class="dot ${pulse}"></span>${esc(sess.status)}</span>
+            ${isPe ? '<span class="badge pe">plan-execute</span>' : ""}
+            ${handoffBadge}
             ${isActive && sess.phase !== sess.status ? `<span class="badge muted">${esc(sess.phase)}</span>` : ""}
             ${telemetryBadges}
             <span class="sess-id">${esc(titleLabel)}</span>
@@ -1156,12 +1371,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           ${sess.project ? `<span>project: <b>${esc(sess.project)}</b></span>` : ""}
           ${sess.parent_session_id ? `<span>parent: <span class="mono">${esc(sess.parent_session_id)}</span></span>` : ""}
           ${sess.root_session_id && sess.root_session_id !== sess.parent_session_id ? `<span>agy: <span class="mono">${esc(sess.root_session_id)}</span></span>` : ""}
-          <span>role: <b>${esc(sess.role)}</b> (${esc(sess.mode)})</span>
-          <span>model: <span class="mono">${esc(sess.endpoint)}/${esc(sess.model)}</span></span>
+          ${pe ? "" : `<span>role: <b>${esc(sess.role)}</b> (${esc(sess.mode)})</span><span>model: <span class="mono">${esc(sess.endpoint)}/${esc(sess.model)}</span></span>`}
           <span>backend: <b>${esc(sess.backend)}</b></span>
           <span>via: ${esc(sess.tool)}</span>
+          ${renderSpeedSummary(sess.metrics, true)}
           ${metricsStr ? `<span class="mono">${esc(metricsStr)}</span>` : ""}
         </div>
+        ${peAgentsHtml}
         <div class="sess-prompt" title="${esc(sess.prompt_preview || "")}">${esc(sess.prompt_preview || "")}</div>
       </div>`;
   }
@@ -1217,7 +1433,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     const waves = new Map();
     for (const s of sessions) {
       const children = childrenByParent.get(s.session_id) || [];
-      if (s.tool === "orchestrate" || children.length > 0) {
+      if ((!isPlanExecuteSession(s) && s.tool === "orchestrate") || children.length > 0) {
         topItems.push({ type: "orch", session: s, children });
       } else if (s.wave_id) {
         if (!waves.has(s.wave_id)) {
@@ -1294,10 +1510,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const key = `${sectionKey}:${cid}`;
       const collapsed = state.collapsedAgents.has(key);
       let orchCount = 0;
+      let peCount = 0;
       let workerCount = 0;
       for (const s of blk.items) {
         const kids = childrenByParent.get(s.session_id) || [];
-        if (s.tool === "orchestrate" || kids.length > 0) {
+        if (isPlanExecuteSession(s) && kids.length === 0) {
+          peCount += 1;
+        } else if (s.tool === "orchestrate" || kids.length > 0) {
           orchCount += 1;
           workerCount += kids.length;
         } else {
@@ -1306,6 +1525,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
       const countsLabel = [
         orchCount ? `${orchCount} orchestrator${orchCount === 1 ? "" : "s"}` : "",
+        peCount ? `${peCount} plan-execute` : "",
         workerCount ? `${workerCount} worker${workerCount === 1 ? "" : "s"}` : "",
       ].filter(Boolean).join(", ");
       const scopeActive = state.scopeParent === cid;
@@ -1429,19 +1649,53 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     updateScopeUrlAndSummary();
 
     const benchBtn = el("benchmark-btn");
+    const benchCancelBtn = el("benchmark-cancel-btn");
     const benchStatus = el("benchmark-status");
+    const benchProg = el("benchmark-progress-label");
     const canBench = Boolean(ov.capabilities && ov.capabilities.can_benchmark);
+    const benchRunning = Boolean(ov.benchmark_running);
+    const benchCancelling = Boolean(ov.benchmark_cancelling);
     if (canBench) {
       benchBtn.classList.remove("hidden");
-      benchBtn.disabled = Boolean(ov.benchmark_running);
-      benchBtn.textContent = ov.benchmark_running ? "Benchmarking..." : "Benchmark Roles";
+      benchBtn.disabled = benchRunning;
+      benchBtn.textContent = benchCancelling ? "Cancelling..." : (benchRunning ? "Benchmarking..." : "Benchmark Roles");
+      if (benchRunning) {
+        benchCancelBtn.classList.remove("hidden");
+        benchCancelBtn.disabled = benchCancelling;
+        benchCancelBtn.textContent = benchCancelling ? "Cancelling..." : "Cancel Benchmark";
+      } else {
+        benchCancelBtn.classList.add("hidden");
+        benchCancelBtn.disabled = false;
+        benchCancelBtn.textContent = "Cancel Benchmark";
+      }
     } else {
       benchBtn.classList.add("hidden");
+      benchCancelBtn.classList.add("hidden");
+      el("bench-config-panel").classList.add("hidden");
+    }
+    if (benchRunning && ov.benchmark_progress) {
+      const bp = ov.benchmark_progress;
+      const done = Number(bp.completed_steps || 0);
+      const tot = Number(bp.total_steps || 0);
+      const ctxLbl = bp.current_context_tokens != null
+        ? formatCtxTokenCount(bp.current_context_tokens)
+        : "";
+      const roleBit = bp.current_role ? ` · ${bp.current_role}` : "";
+      const slotBit = bp.current_slots ? ` ${bp.current_slots}×` : "";
+      const ctxBit = ctxLbl ? ` @ ${ctxLbl}` : "";
+      benchProg.classList.remove("hidden");
+      benchProg.textContent = tot > 0 ? `${done}/${tot}${roleBit}${ctxBit}${slotBit}` : "preparing...";
+    } else {
+      benchProg.classList.add("hidden");
+      benchProg.textContent = "";
     }
     if (ov.last_benchmark) {
       const lb = ov.last_benchmark;
       benchStatus.classList.remove("hidden");
-      if (lb.ok) {
+      if (lb.cancelled) {
+        benchStatus.className = "badge warn";
+        benchStatus.textContent = `bench cancelled (${lb.succeeded || 0}/${lb.total || 0})`;
+      } else if (lb.ok) {
         benchStatus.className = "badge ok";
         benchStatus.textContent = `bench ${lb.succeeded}/${lb.total} ok (${lb.duration_s}s)`;
       } else {
@@ -1452,29 +1706,360 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       benchStatus.classList.add("hidden");
     }
 
+    syncBenchmarkRoleChecks(ov);
     renderEndpoints(ov);
     renderWorkerRoles(ov);
+    renderBenchmarkMatrix(ov);
     renderWorkQueues(ov);
     renderSessions(ov);
   }
 
+  function syncBenchmarkRoleChecks(ov) {
+    const wrap = el("bench-roles-checks");
+    if (!wrap) return;
+    const roleNames = Array.isArray(ov && ov.worker_roles)
+      ? ov.worker_roles.filter((r) => r.configured !== false).map((r) => r.role)
+      : [];
+    const key = roleNames.join(",");
+    if (key === state.benchRolesKey) return;
+    const firstLoad = state.benchSelectedRoles === null;
+    if (firstLoad) state.benchSelectedRoles = new Set(roleNames);
+    else {
+      for (const name of roleNames) {
+        if (!state.benchRolesKey.split(",").includes(name)) state.benchSelectedRoles.add(name);
+      }
+    }
+    state.benchRolesKey = key;
+    if (!roleNames.length) {
+      wrap.innerHTML = '<span class="muted">No configured roles</span>';
+      return;
+    }
+    wrap.innerHTML = roleNames.map((name) => {
+      const checked = state.benchSelectedRoles.has(name) ? "checked" : "";
+      return `<label><input type="checkbox" class="bench-role-cb" value="${esc(name)}" ${checked}> <span class="mono">${esc(name)}</span></label>`;
+    }).join("");
+    wrap.querySelectorAll(".bench-role-cb").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const val = cb.value;
+        if (cb.checked) state.benchSelectedRoles.add(val);
+        else state.benchSelectedRoles.delete(val);
+      });
+    });
+  }
+
+  function formatCtxTokenCount(tok) {
+    const n = Number(tok);
+    if (Number.isNaN(n) || n <= 0) return "short";
+    if (n >= 1048576 && n % 1048576 === 0) return (n / 1048576) + "M";
+    if (n >= 1024 && n <= 0x40000000 && (n & (n - 1)) === 0) return (n / 1024) + "k";
+    if (n >= 1000000) return (n / 1000000).toFixed(2).replace(/\.?0+$/, "") + "M";
+    if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.?0+$/, "") + "k";
+    return String(Math.round(n));
+  }
+
+  function parseCtxTokenStr(raw) {
+    let s = String(raw || "").trim().toLowerCase();
+    if (!s) return NaN;
+    let mult = 1;
+    if (s.endsWith("k")) {
+      mult = 1024;
+      s = s.slice(0, -1).trim();
+    } else if (s.endsWith("m")) {
+      mult = 1048576;
+      s = s.slice(0, -1).trim();
+    }
+    const n = Number(s);
+    if (Number.isNaN(n) || n < 0) return NaN;
+    return Math.round(n * mult);
+  }
+
+  function formatBenchContextLabel(pt) {
+    if (!pt || pt.target_context_tokens == null) return "short";
+    const base = formatCtxTokenCount(pt.target_context_tokens);
+    if (pt.prompt_tokens != null && Number(pt.prompt_tokens) > 0) {
+      return `${base} (${formatCompactNum(pt.prompt_tokens)}p)`;
+    }
+    return base;
+  }
+
+  function renderBenchmarkMatrix(ov) {
+    const btn = el("benchmark-results-btn");
+    const modal = el("bench-results-modal");
+    const wrap = el("bench-results-wrap");
+    const metaEl = el("bench-modal-meta");
+    const countEl = el("bench-res-count");
+    if (!wrap) return;
+
+    const runningPts = (ov && ov.benchmark_running && ov.benchmark_progress && Array.isArray(ov.benchmark_progress.points))
+      ? ov.benchmark_progress.points
+      : [];
+    let rows = [];
+    let metaCls = "muted";
+    let metaText = "";
+    if (runningPts.length) {
+      rows = runningPts;
+      metaCls = "run";
+      metaText = `live (${runningPts.length} pts)`;
+    } else if (ov && ov.last_benchmark && Array.isArray(ov.last_benchmark.results)) {
+      const lb = ov.last_benchmark;
+      for (const r of lb.results) {
+        if (Array.isArray(r.context_curve) && r.context_curve.length) {
+          for (const pt of r.context_curve) rows.push(pt);
+        } else {
+          rows.push({
+            role: r.role,
+            target_context_tokens: 0,
+            slots: 1,
+            prefill_tok_s: r.measured_prefill_tok_s ?? null,
+            ttft_s: r.measured_ttft_s ?? null,
+            per_slot_tok_s: r.measured_tok_s ?? null,
+            aggregate_tok_s: r.measured_tok_s ?? null,
+            ok: Boolean(r.ok),
+            cancelled: Boolean(r.cancelled),
+            error: r.error,
+          });
+        }
+      }
+      metaCls = lb.cancelled ? "warn" : (lb.ok ? "ok" : "err");
+      metaText = lb.cancelled ? "cancelled" : (lb.ok ? `${lb.duration_s}s` : "failed");
+    } else if (ov && Array.isArray(ov.persisted_benchmarks) && ov.persisted_benchmarks.length) {
+      rows = ov.persisted_benchmarks;
+      metaCls = "muted";
+      metaText = `saved baseline (${rows.length} pts)`;
+    }
+
+    if (btn) {
+      if (rows.length) {
+        btn.classList.remove("hidden");
+        btn.textContent = runningPts.length ? `Live Results (${rows.length})` : `Benchmark Results (${rows.length})`;
+      } else {
+        btn.classList.add("hidden");
+      }
+    }
+
+    const roleSel = el("bench-res-role");
+    const ctxSel = el("bench-res-ctx");
+    const slotSel = el("bench-res-slots");
+    if (roleSel && ctxSel && slotSel) {
+      const roles = Array.from(new Set(rows.map((r) => String(r.role || "")).filter(Boolean))).sort();
+      syncSelectOptions(roleSel, roles, "All roles");
+
+      const ctxVals = Array.from(new Set(rows.map((r) => Number(r.target_context_tokens || 0)))).sort((a, b) => a - b);
+      const curCtx = ctxSel.value;
+      ctxSel.innerHTML = ['<option value="">All contexts</option>'].concat(
+        ctxVals.map((c) => {
+          const lbl = c <= 0 ? "short (0)" : formatCtxTokenCount(c);
+          return `<option value="${esc(String(c))}">${esc(lbl)}</option>`;
+        })
+      ).join("");
+      if (curCtx && ctxVals.some((c) => String(c) === curCtx)) ctxSel.value = curCtx;
+
+      const slotVals = Array.from(new Set(rows.map((r) => Number(r.slots || 1)))).sort((a, b) => a - b);
+      const curSlot = slotSel.value;
+      slotSel.innerHTML = ['<option value="">All slots</option>'].concat(
+        slotVals.map((k) => `<option value="${esc(String(k))}">${esc(String(k))}&times;</option>`)
+      ).join("");
+      if (curSlot && slotVals.some((k) => String(k) === curSlot)) slotSel.value = curSlot;
+    }
+
+    if (!modal || modal.classList.contains("hidden")) {
+      return;
+    }
+
+    if (metaEl) {
+      metaEl.className = "badge " + metaCls;
+      metaEl.textContent = metaText || `${rows.length} pts`;
+    }
+
+    const roleFilter = roleSel ? roleSel.value : "";
+    const ctxFilter = ctxSel ? ctxSel.value : "";
+    const slotFilter = slotSel ? slotSel.value : "";
+    const q = el("bench-res-search") ? el("bench-res-search").value.trim().toLowerCase() : "";
+
+    const filtered = rows.filter((pt) => {
+      if (roleFilter && String(pt.role || "") !== roleFilter) return false;
+      if (ctxFilter !== "" && String(Number(pt.target_context_tokens || 0)) !== ctxFilter) return false;
+      if (slotFilter !== "" && String(Number(pt.slots || 1)) !== slotFilter) return false;
+      if (q) {
+        const hay = `${pt.role || ""} ${pt.model || ""} ${pt.endpoint || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (countEl) countEl.textContent = `${filtered.length} / ${rows.length} rows`;
+
+    const prevTop = wrap.scrollTop;
+    if (!filtered.length) {
+      wrap.innerHTML = '<div class="empty">No matching benchmark rows.</div>';
+      wrap.scrollTop = prevTop;
+      return;
+    }
+
+    const trHtml = filtered.map((pt) => {
+      const pf = pt.prefill_tok_s != null ? `${formatTokRate(pt.prefill_tok_s)}` : "—";
+      const tt = pt.ttft_s != null ? `${Number(pt.ttft_s).toFixed(2)}s` : "—";
+      const dec = pt.per_slot_tok_s != null ? `${formatTokRate(pt.per_slot_tok_s)}` : "—";
+      const agg = (pt.aggregate_tok_s != null && Number(pt.slots || 1) > 1) ? `${formatTokRate(pt.aggregate_tok_s)}` : dec;
+      let statusCell = '<span class="badge ok">ok</span>';
+      if (pt.skipped) {
+        statusCell = `<span class="badge warn" title="${esc(pt.skip_reason || "")}">skipped</span>`;
+      } else if (pt.cancelled) {
+        statusCell = `<span class="badge warn">cancelled</span>`;
+      } else if (pt.ok === false) {
+        statusCell = `<span class="badge err" title="${esc(pt.error || "")}">${esc((pt.error || "failed").slice(0, 32))}</span>`;
+      }
+      return `
+        <tr>
+          <td class="mono"><b>${esc(pt.role || "?")}</b></td>
+          <td class="mono">${esc(formatBenchContextLabel(pt))}</td>
+          <td class="mono">${esc(pt.slots || 1)}&times;</td>
+          <td class="mono">${esc(pf)}</td>
+          <td class="mono">${esc(tt)}</td>
+          <td class="mono" style="color:#7ee787;">${esc(dec)}</td>
+          <td class="mono">${esc(agg)}</td>
+          <td>${statusCell}</td>
+        </tr>`;
+    }).join("");
+    wrap.innerHTML = `
+      <table class="roles-table">
+        <thead>
+          <tr>
+            <th>Role</th>
+            <th>Context</th>
+            <th>Slots</th>
+            <th>Prefill</th>
+            <th>TTFT</th>
+            <th>Decode / Slot</th>
+            <th>Total Agg</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>${trHtml}</tbody>
+      </table>`;
+    wrap.scrollTop = prevTop;
+  }
+
+  function openBenchmarkResultsModal() {
+    const modal = el("bench-results-modal");
+    if (!modal) return;
+    modal.classList.remove("hidden");
+    document.body.style.overflow = "hidden";
+    renderBenchmarkMatrix(state.overview);
+  }
+
+  function closeBenchmarkResultsModal() {
+    const modal = el("bench-results-modal");
+    if (!modal) return;
+    modal.classList.add("hidden");
+    document.body.style.overflow = "";
+  }
+
+  function applyBenchmarkPreset(name) {
+    const map = {
+      quick: { ctx: [0], custom: "", maxTokens: 256, samples: 1, timeout: 180, conc: true },
+      coding: { ctx: [0, 8192, 32768], custom: "", maxTokens: 384, samples: 1, timeout: 240, conc: true },
+      long: { ctx: [0, 8192, 32768, 65536], custom: "", maxTokens: 384, samples: 1, timeout: 360, conc: true },
+    };
+    const p = map[name];
+    if (!p) return;
+    document.querySelectorAll(".bench-ctx-cb").forEach((cb) => {
+      cb.checked = p.ctx.includes(Number(cb.value));
+    });
+    el("bench-ctx-custom").value = p.custom;
+    el("bench-max-tokens").value = String(p.maxTokens);
+    el("bench-samples").value = String(p.samples);
+    el("bench-timeout").value = String(p.timeout);
+    el("bench-concurrency").checked = p.conc;
+  }
+
+  function collectBenchmarkOptions() {
+    const ctxSet = [];
+    document.querySelectorAll(".bench-ctx-cb:checked").forEach((cb) => {
+      const v = Number(cb.value);
+      if (!Number.isNaN(v) && !ctxSet.includes(v)) ctxSet.push(v);
+    });
+    const customRaw = (el("bench-ctx-custom").value || "").trim();
+    if (customRaw) {
+      for (const tok of customRaw.split(",")) {
+        const s = tok.trim();
+        if (!s) continue;
+        const n = parseCtxTokenStr(s);
+        if (!Number.isNaN(n) && n >= 0 && !ctxSet.includes(n)) {
+          ctxSet.push(n);
+        }
+      }
+    }
+    const roleChecks = Array.from(document.querySelectorAll(".bench-role-cb"));
+    const selectedRoles = roleChecks.filter((cb) => cb.checked).map((cb) => cb.value);
+    const allRoleCount = roleChecks.length;
+    const payload = {
+      mode: el("bench-mode").value || "api",
+      samples: Math.max(1, Math.min(5, Number(el("bench-samples").value) || 1)),
+      max_tokens: Math.max(64, Math.min(2048, Number(el("bench-max-tokens").value) || 384)),
+      baseline_task_tokens: 4000,
+      test_concurrency: Boolean(el("bench-concurrency").checked),
+      seed_store: Boolean(el("bench-seed").checked),
+      wake: Boolean(el("bench-wake").checked),
+      cache_bust: Boolean(el("bench-cache-bust").checked),
+      timeout_seconds: Math.max(30, Number(el("bench-timeout").value) || 240),
+      context_sizes: ctxSet.length ? ctxSet : [0],
+    };
+    if (allRoleCount > 0 && selectedRoles.length > 0 && selectedRoles.length < allRoleCount) {
+      payload.roles = selectedRoles;
+    }
+    return { payload, emptyRoles: allRoleCount > 0 && selectedRoles.length === 0 };
+  }
+
   async function triggerBenchmark() {
+    const { payload, emptyRoles } = collectBenchmarkOptions();
+    if (emptyRoles) {
+      alert("Select at least one role to benchmark.");
+      return;
+    }
+    el("bench-config-panel").classList.add("hidden");
     const btn = el("benchmark-btn");
+    const cancelBtn = el("benchmark-cancel-btn");
     btn.disabled = true;
     btn.textContent = "Benchmarking...";
+    cancelBtn.classList.remove("hidden");
+    cancelBtn.disabled = false;
+    cancelBtn.textContent = "Cancel Benchmark";
     try {
       const r = await apiFetch("/api/v1/benchmark", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "api", samples: 1, max_tokens: 384, baseline_task_tokens: 4000, test_concurrency: true }),
+        body: JSON.stringify(payload),
       });
       const body = await r.json();
       if (!r.ok && r.status !== 409) {
+        cancelBtn.classList.add("hidden");
+        btn.disabled = false;
+        btn.textContent = "Benchmark Roles";
         alert("Benchmark failed: " + (body.error || r.status));
       }
       await fetchOverview(false);
     } catch (err) {
+      cancelBtn.classList.add("hidden");
+      btn.disabled = false;
+      btn.textContent = "Benchmark Roles";
       alert("Benchmark error: " + err);
+    }
+  }
+
+  async function cancelBenchmark() {
+    const cancelBtn = el("benchmark-cancel-btn");
+    cancelBtn.disabled = true;
+    cancelBtn.textContent = "Cancelling...";
+    try {
+      const r = await apiFetch("/api/v1/benchmark/cancel", { method: "POST" });
+      const body = await r.json();
+      if (!r.ok && r.status !== 409) {
+        alert("Cancel benchmark failed: " + (body.error || r.status));
+      }
+      await fetchOverview(false);
+    } catch (err) {
+      alert("Cancel benchmark error: " + err);
     }
   }
 
@@ -1539,11 +2124,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       cancelBtn.classList.add("hidden");
     }
 
+    const pe = (m.plan_execute && typeof m.plan_execute === "object") ? m.plan_execute : null;
+    const isPe = isPlanExecuteSession(s);
+    const isSessActive = s.status === "running" || s.status === "orphaned_running" || s.status === "stale";
     const turnsVal = m.turns != null ? String(m.turns) : "0";
     const turnsStr = s.max_steps != null ? `${turnsVal} / ${s.max_steps}` : (m.turns != null ? turnsVal : "—");
     const ctxInfo = formatContextSummary({ ...s, metrics: m });
     const ctxHtml = ctxInfo
-      ? `<span class="ctx-meter"><b>Context:</b> <span class="mono">${esc(ctxInfo.text)}</span>${ctxInfo.pct != null ? `<span class="ctx-bar-wrap"><span class="ctx-bar-fill ${ctxInfo.cls}" style="width:${Math.min(100, ctxInfo.pct)}%"></span></span>` : ""}${m.peak_context_tokens != null && Number(m.peak_context_tokens) > ctxInfo.ctx ? ` <span class="muted">(peak ${esc(formatCompactNum(m.peak_context_tokens))})</span>` : ""}</span>`
+      ? `<span class="ctx-meter"><b>${pe ? "Active Context" : "Context"}:</b> <span class="mono">${esc(ctxInfo.text)}</span>${ctxInfo.pct != null ? `<span class="ctx-bar-wrap"><span class="ctx-bar-fill ${ctxInfo.cls}" style="width:${Math.min(100, ctxInfo.pct)}%"></span></span>` : ""}${m.peak_context_tokens != null && Number(m.peak_context_tokens) > ctxInfo.ctx ? ` <span class="muted">(peak ${esc(formatCompactNum(m.peak_context_tokens))})</span>` : ""}</span>`
       : (s.context_window != null ? `<span><b>Context Limit:</b> <span class="mono">${esc(formatCompactNum(s.context_window))}</span></span>` : "");
     const cumParts = [];
     if (m.input_tokens != null) cumParts.push("in:" + formatCompactNum(m.input_tokens));
@@ -1554,33 +2142,44 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       ? `<span><b>Cumulative Tokens:</b> <span class="mono">${esc(formatCompactNum(m.total_tokens))}${cumParts.length ? ` (${esc(cumParts.join(", "))})` : ""}</span></span>`
       : "";
     const healthBadges = renderTelemetryBadges(m);
+    const handoffLabel = pe
+      ? `${pe.handoffs || 0}${Number(pe.max_handoffs || 0) > 0 ? "/" + pe.max_handoffs : " (unlimited)"}`
+      : "";
+    const peGridHtml = pe
+      ? `<div class="pe-insp-grid">${renderPlanExecuteAgentCard("Planner", pe.planner, pe.active_phase === "plan", isSessActive, false)}${renderPlanExecuteAgentCard("Executor", pe.executor, pe.active_phase === "execute", isSessActive, false)}</div>`
+      : "";
 
     el("insp-meta").innerHTML = `
-      <div style="display:flex;flex-wrap:wrap;gap:10px;">
+      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
         <span><b>ID:</b> <span class="mono">${esc(s.session_id)}</span></span>
+        ${isPe ? '<span class="badge pe">Plan-Execute</span>' : ""}
+        ${pe ? `<span><b>Handoffs:</b> <span class="mono">${esc(handoffLabel)}</span></span>` : ""}
+        ${pe && pe.opencode_session_id ? `<span><b>OpenCode Session:</b> <span class="mono">${esc(pe.opencode_session_id)}</span></span>` : ""}
         ${s.host_id ? `<span><b>Host:</b> ${esc(s.host_id)}</span>` : ""}
         ${s.project ? `<span><b>Project:</b> ${esc(s.project)}</span>` : ""}
         ${s.parent_session_id ? `<span><b>Parent:</b> <span class="mono">${esc(s.parent_session_id)}</span></span>` : ""}
         ${s.root_session_id && s.root_session_id !== s.parent_session_id ? `<span><b>Agy / Root:</b> <span class="mono">${esc(s.root_session_id)}</span></span>` : ""}
-        <span><b>Role:</b> ${esc(s.role)} (${esc(s.mode)})</span>
-        <span><b>Model:</b> <span class="mono">${esc(s.endpoint)}/${esc(s.model)}</span></span>
+        ${pe ? "" : `<span><b>Role:</b> ${esc(s.role)} (${esc(s.mode)})</span><span><b>Model:</b> <span class="mono">${esc(s.endpoint)}/${esc(s.model)}</span></span>`}
         <span><b>Backend:</b> ${esc(s.backend)} (${esc(s.effort)})</span>
         <span><b>Duration:</b> ${esc(formatDuration(s))}</span>
       </div>
+      ${peGridHtml}
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;">
         <span><b>Turns:</b> <span class="mono">${esc(turnsStr)}</span></span>
         <span><b>Tools:</b> <span class="mono">${esc(m.tool_calls != null ? m.tool_calls : 0)}</span></span>
+        ${renderSpeedSummary(m, true)}
         ${ctxHtml}
         ${cumHtml}
         ${healthBadges}
       </div>
       <div class="muted"><b>CWD:</b> <span class="mono">${esc(s.cwd)}</span></div>
       <div><b>Prompt:</b> ${esc(s.prompt_preview || "")}</div>
-      ${s.events_truncated ? '<div class="badge warn">Transcript event log cap reached; showing partial stream + final output.</div>' : ""}`;
+      ${s.events_truncated ? '<div class="badge warn">Rolling transcript cap reached; older events trimmed (showing latest live stream).</div>' : ""}`;
   }
 
   function renderTranscript() {
     const container = el("transcript");
+    const prevScrollTop = container.scrollTop;
     const showThinking = el("insp-show-thinking").checked;
     const events = state.events;
 
@@ -1651,10 +2250,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
       if (t === "phase") {
         const p = item.payload || {};
+        if (p.phase === "running:plan" || p.phase === "running:execute") {
+          const s = state.sessionDetail;
+          const pe = (s && s.metrics && s.metrics.plan_execute) ? s.metrics.plan_execute : null;
+          const targetRole = p.phase === "running:plan"
+            ? (pe && pe.planner ? `Planner (${pe.planner.role})` : "Planner")
+            : (pe && pe.executor ? `Executor (${pe.executor.role})` : "Executor");
+          return `<div class="ev-handoff"><span>&longrightarrow; Switched to ${esc(targetRole)}</span><span class="muted">${esc(item.ts || "")}</span></div>`;
+        }
         return `<div class="ev-phase">[${esc(item.ts)}] phase → ${esc(p.phase || "")}${p.status ? " (" + esc(p.status) + ")" : ""}</div>`;
       }
       if (t === "truncated") {
-        return `<div class="badge warn">Event stream truncated at byte limit.</div>`;
+        return `<div class="badge warn">Older transcript events trimmed at byte limit &mdash; continuing live stream.</div>`;
       }
       return "";
     }).join("");
@@ -1662,6 +2269,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     container.innerHTML = html || '<div class="empty">No displayable events yet.</div>';
     if (el("insp-autoscroll").checked) {
       container.scrollTop = container.scrollHeight;
+    } else {
+      container.scrollTop = prevScrollTop;
     }
   }
 
@@ -1675,12 +2284,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     state.events = [];
     state.lastSeq = 0;
     state.sessionDetail = null;
+    el("transcript").scrollTop = 0;
     el("inspector").classList.remove("hidden");
     el("main-layout").classList.add("with-inspector");
     renderSessions(state.overview);
 
     try {
-      const r = await apiFetch("/api/v1/sessions/" + encodeURIComponent(sid) + "?after_seq=0&limit=1000");
+      const r = await apiFetch("/api/v1/sessions/" + encodeURIComponent(sid) + "?after_seq=0&limit=3000");
       if (r.ok) {
         const body = await r.json();
         state.sessionDetail = body.session;
@@ -1806,13 +2416,124 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       renderSessions(state.overview);
     });
   });
-  el("benchmark-btn").addEventListener("click", triggerBenchmark);
+  function normalizeWheelDelta(delta, deltaMode, pageSize) {
+    if (!delta) return 0;
+    if (deltaMode === 1) return delta * 20;
+    if (deltaMode === 2) return delta * (pageSize || 400);
+    return delta;
+  }
+
+  function isScrollable(node, axis) {
+    if (!node || node.nodeType !== 1) return false;
+    const style = window.getComputedStyle(node);
+    const ov = axis === "x" ? style.overflowX : style.overflowY;
+    if (ov !== "auto" && ov !== "scroll") return false;
+    return axis === "x"
+      ? node.scrollWidth > node.clientWidth + 1
+      : node.scrollHeight > node.clientHeight + 1;
+  }
+
+  function canScrollInDirection(node, axis, delta) {
+    if (!node || !delta) return false;
+    if (axis === "x") {
+      return delta > 0
+        ? node.scrollLeft + node.clientWidth < node.scrollWidth - 1
+        : node.scrollLeft > 0;
+    }
+    return delta > 0
+      ? node.scrollTop + node.clientHeight < node.scrollHeight - 1
+      : node.scrollTop > 0;
+  }
+
+  el("benchmark-btn").addEventListener("click", () => {
+    const panel = el("bench-config-panel");
+    panel.classList.toggle("hidden");
+    if (!panel.classList.contains("hidden") && state.overview) {
+      syncBenchmarkRoleChecks(state.overview);
+    }
+  });
+  el("bench-close-btn").addEventListener("click", () => {
+    el("bench-config-panel").classList.add("hidden");
+  });
+  el("bench-run-btn").addEventListener("click", triggerBenchmark);
+  el("bench-roles-all").addEventListener("click", () => {
+    document.querySelectorAll(".bench-role-cb").forEach((cb) => {
+      cb.checked = true;
+      if (state.benchSelectedRoles) state.benchSelectedRoles.add(cb.value);
+    });
+  });
+  el("bench-roles-none").addEventListener("click", () => {
+    document.querySelectorAll(".bench-role-cb").forEach((cb) => {
+      cb.checked = false;
+      if (state.benchSelectedRoles) state.benchSelectedRoles.delete(cb.value);
+    });
+  });
+  document.querySelectorAll(".bench-preset-btn").forEach((pbtn) => {
+    pbtn.addEventListener("click", () => applyBenchmarkPreset(pbtn.getAttribute("data-bench-preset")));
+  });
+  el("benchmark-cancel-btn").addEventListener("click", cancelBenchmark);
+  el("benchmark-results-btn").addEventListener("click", openBenchmarkResultsModal);
+  el("bench-modal-close").addEventListener("click", closeBenchmarkResultsModal);
+  el("bench-results-modal").addEventListener("click", (e) => {
+    if (e.target === el("bench-results-modal")) closeBenchmarkResultsModal();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !el("bench-results-modal").classList.contains("hidden")) {
+      closeBenchmarkResultsModal();
+    }
+  });
+  ["bench-res-role", "bench-res-ctx", "bench-res-slots", "bench-res-search"].forEach((id) => {
+    el(id).addEventListener("input", () => renderBenchmarkMatrix(state.overview));
+    el(id).addEventListener("change", () => renderBenchmarkMatrix(state.overview));
+  });
   el("refresh-btn").addEventListener("click", () => fetchOverview(true));
   el("insp-close-btn").addEventListener("click", closeInspector);
   el("insp-show-thinking").addEventListener("change", renderTranscript);
   el("insp-cancel-btn").addEventListener("click", () => {
     if (state.selectedId) cancelSession(state.selectedId, el("insp-cancel-btn"));
   });
+  el("inspector").addEventListener("wheel", (e) => {
+    if (e.ctrlKey) return;
+    e.preventDefault();
+    const inspectorEl = el("inspector");
+    const transcriptEl = el("transcript");
+    const dy = normalizeWheelDelta(e.deltaY, e.deltaMode, transcriptEl ? transcriptEl.clientHeight : 400);
+    const dx = normalizeWheelDelta(e.deltaX, e.deltaMode, transcriptEl ? transcriptEl.clientWidth : 400);
+    const startNode = (e.target && e.target.nodeType === 1) ? e.target : (e.target ? e.target.parentElement : null);
+
+    if (dy !== 0) {
+      const candidates = [];
+      let cur = startNode;
+      while (cur && cur !== inspectorEl) {
+        if (isScrollable(cur, "y")) candidates.push(cur);
+        cur = cur.parentElement;
+      }
+      if (
+        transcriptEl &&
+        !candidates.includes(transcriptEl) &&
+        transcriptEl.scrollHeight > transcriptEl.clientHeight + 1
+      ) {
+        candidates.push(transcriptEl);
+      }
+      for (const cand of candidates) {
+        if (canScrollInDirection(cand, "y", dy)) {
+          cand.scrollTop += dy;
+          break;
+        }
+      }
+    }
+
+    if (dx !== 0) {
+      let cur = startNode;
+      while (cur && cur !== inspectorEl) {
+        if (isScrollable(cur, "x") && canScrollInDirection(cur, "x", dx)) {
+          cur.scrollLeft += dx;
+          break;
+        }
+        cur = cur.parentElement;
+      }
+    }
+  }, { passive: false });
   el("auth-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     uiToken = el("auth-input").value.trim();

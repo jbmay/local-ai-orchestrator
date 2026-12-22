@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -320,7 +321,15 @@ def _is_model_running_ready(endpoint: EndpointConfig, model_id: str, timeout: fl
     return False
 
 
-def prewarm_model(endpoint: EndpointConfig, model_id: str, timeout_seconds: int) -> tuple[bool, str]:
+def prewarm_model(
+    endpoint: EndpointConfig,
+    model_id: str,
+    timeout_seconds: int,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    if cancel_event is not None and cancel_event.is_set():
+        return False, "Cancelled by user"
     if not endpoint.prewarm_path:
         return True, "skipped"
     if _is_model_running_ready(endpoint, model_id):
@@ -339,7 +348,10 @@ def prewarm_model(endpoint: EndpointConfig, model_id: str, timeout_seconds: int)
         url,
         timeout=float(wait_timeout),
         headers=endpoint.auth_headers(),
+        cancel_event=cancel_event,
     )
+    if cancel_event is not None and cancel_event.is_set():
+        return False, "Cancelled by user"
     if ok or _is_model_running_ready(endpoint, model_id, timeout=5.0):
         return True, "ready"
     detail = err or f"status={status} payload={payload}"
@@ -378,7 +390,7 @@ def _clean_subprocess_env() -> dict[str, str]:
     return env
 
 
-def _empty_metrics() -> dict[str, int | None]:
+def _empty_metrics() -> dict[str, Any]:
     return {
         "turns": None,
         "tool_calls": None,
@@ -392,6 +404,12 @@ def _empty_metrics() -> dict[str, int | None]:
         "context_tokens": None,
         "peak_context_tokens": None,
         "compactions": 0,
+        "prefill_tokens": None,
+        "prefill_s": None,
+        "prefill_tok_s": None,
+        "decode_tokens": None,
+        "decode_s": None,
+        "decode_tok_s": None,
     }
 
 
@@ -399,6 +417,222 @@ def _opt_int(delta: Any) -> int | None:
     if isinstance(delta, bool) or not isinstance(delta, (int, float)):
         return None
     return int(delta)
+
+
+def _opt_float(delta: Any) -> float | None:
+    if isinstance(delta, bool) or not isinstance(delta, (int, float)):
+        return None
+    return float(delta)
+
+
+def _ms_to_seconds(val: Any) -> float | None:
+    num = _opt_float(val)
+    if num is None or num <= 0:
+        return None
+    return num / 1000.0 if num > 1e11 else num
+
+
+def _extract_event_ts_s(event: dict[str, Any], part: dict[str, Any] | None = None) -> float:
+    ts = _ms_to_seconds(event.get("timestamp"))
+    if ts is not None:
+        return ts
+    if isinstance(part, dict):
+        ts = _ms_to_seconds(part.get("timestamp"))
+        if ts is not None:
+            return ts
+    return time.monotonic()
+
+
+def _accumulate_speed_sample(
+    metrics: dict[str, Any],
+    *,
+    prefill_tokens: int | None = None,
+    prefill_s: float | None = None,
+    decode_tokens: int | None = None,
+    decode_s: float | None = None,
+) -> None:
+    """Accumulate timed prefill/decode tokens & durations and recompute weighted tok/s rates."""
+    if prefill_tokens is not None and prefill_tokens > 0 and prefill_s is not None and prefill_s >= 0.02:
+        prev_pt = _opt_int(metrics.get("prefill_tokens")) or 0
+        prev_ps = _opt_float(metrics.get("prefill_s")) or 0.0
+        new_pt = prev_pt + int(prefill_tokens)
+        new_ps = prev_ps + float(prefill_s)
+        metrics["prefill_tokens"] = new_pt
+        metrics["prefill_s"] = round(new_ps, 3)
+        metrics["prefill_tok_s"] = round(float(new_pt) / new_ps, 1)
+
+    if decode_tokens is not None and decode_tokens > 0 and decode_s is not None and decode_s >= 0.02:
+        prev_dt = _opt_int(metrics.get("decode_tokens")) or 0
+        prev_ds = _opt_float(metrics.get("decode_s")) or 0.0
+        new_dt = prev_dt + int(decode_tokens)
+        new_ds = prev_ds + float(decode_s)
+        metrics["decode_tokens"] = new_dt
+        metrics["decode_s"] = round(new_ds, 3)
+        metrics["decode_tok_s"] = round(float(new_dt) / new_ds, 1)
+
+
+_SPEED_METRIC_KEYS = (
+    "prefill_tokens",
+    "prefill_s",
+    "prefill_tok_s",
+    "decode_tokens",
+    "decode_s",
+    "decode_tok_s",
+)
+
+
+def _merge_speed_metrics(
+    target: dict[str, Any],
+    source: dict[str, Any] | None,
+    *,
+    overwrite: bool = False,
+) -> None:
+    if not isinstance(source, dict):
+        return
+    for key in _SPEED_METRIC_KEYS:
+        val = source.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        if overwrite or target.get(key) is None:
+            target[key] = val
+
+
+def _extract_explicit_opencode_speed(
+    metrics: dict[str, Any],
+    event: dict[str, Any],
+    part: dict[str, Any],
+    s_in: int | None,
+    s_out: int | None,
+    s_reas: int | None,
+) -> bool:
+    """Extract per-turn prefill/decode timings from explicit OpenCode time/timings objects if present."""
+    timings = part.get("timings") if isinstance(part.get("timings"), dict) else event.get("timings")
+    if isinstance(timings, dict):
+        p_n = _opt_int(timings.get("prompt_n")) or s_in
+        p_ms = _opt_float(timings.get("prompt_ms"))
+        d_n = _opt_int(timings.get("predicted_n")) or ((s_out or 0) + (s_reas or 0))
+        d_ms = _opt_float(timings.get("predicted_ms"))
+        if (p_ms and p_ms >= 20) or (d_ms and d_ms >= 20):
+            _accumulate_speed_sample(
+                metrics,
+                prefill_tokens=p_n,
+                prefill_s=(p_ms / 1000.0) if p_ms else None,
+                decode_tokens=d_n if d_n and d_n > 0 else None,
+                decode_s=(d_ms / 1000.0) if d_ms else None,
+            )
+            return True
+
+    t_obj = part.get("time") if isinstance(part.get("time"), dict) else event.get("time")
+    if isinstance(t_obj, dict):
+        created = _opt_float(t_obj.get("created"))
+        first_tok = _opt_float(t_obj.get("firstToken"))
+        streamed = _opt_float(t_obj.get("streamed"))
+        completed = _opt_float(t_obj.get("completed"))
+        p_s = ((first_tok - created) / 1000.0) if (created is not None and first_tok is not None and first_tok > created) else None
+        d_end = streamed if (streamed is not None and first_tok is not None and streamed > first_tok) else completed
+        d_s = ((d_end - first_tok) / 1000.0) if (first_tok is not None and d_end is not None and d_end > first_tok) else None
+        d_tok = (s_out or 0) + (s_reas or 0)
+        if (p_s is not None and p_s >= 0.02) or (d_s is not None and d_s >= 0.02):
+            _accumulate_speed_sample(
+                metrics,
+                prefill_tokens=s_in,
+                prefill_s=p_s,
+                decode_tokens=d_tok if d_tok > 0 else None,
+                decode_s=d_s,
+            )
+            return True
+    return False
+
+
+def _resolve_opencode_db_path() -> Path:
+    override = os.environ.get("LOCAL_AI_OPENCODE_DB", "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local" / "share")
+    return base / "opencode" / "opencode.db"
+
+
+def _query_opencode_db_speed_metrics(
+    opencode_session_id: str | None,
+    *,
+    min_created_ms: int | None = None,
+    agent_filter: str | None = None,
+) -> dict[str, Any] | None:
+    """Query OpenCode's ``session_message`` timing fields for exact prefill/decode tok/s."""
+    if not opencode_session_id:
+        return None
+    db_path = _resolve_opencode_db_path()
+    if not db_path.is_file():
+        return None
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.3)
+        rows = conn.execute(
+            "SELECT time_created, data FROM session_message WHERE session_id = ? ORDER BY seq ASC",
+            (opencode_session_id,),
+        ).fetchall()
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    if not rows:
+        return None
+
+    out: dict[str, Any] = {}
+    for time_created, raw_data in rows:
+        if min_created_ms is not None and isinstance(time_created, (int, float)) and time_created < min_created_ms:
+            continue
+        if not isinstance(raw_data, str) or not raw_data.startswith("{"):
+            continue
+        try:
+            data = json.loads(raw_data)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if agent_filter and isinstance(data.get("agent"), str) and data.get("agent") != agent_filter:
+            continue
+        tokens = data.get("tokens")
+        t_obj = data.get("time")
+        if not isinstance(tokens, dict) or not isinstance(t_obj, dict):
+            continue
+
+        created = _opt_float(t_obj.get("created"))
+        first_tok = _opt_float(t_obj.get("firstToken"))
+        streamed = _opt_float(t_obj.get("streamed"))
+        completed = _opt_float(t_obj.get("completed"))
+
+        s_in = _opt_int(tokens.get("input", tokens.get("inputTokens")))
+        s_out = _opt_int(tokens.get("output", tokens.get("outputTokens"))) or 0
+        s_reas = _opt_int(tokens.get("reasoning", tokens.get("reasoningTokens"))) or 0
+        d_tok = s_out + s_reas
+
+        p_s = ((first_tok - created) / 1000.0) if (created is not None and first_tok is not None and first_tok > created) else None
+        if streamed is not None and first_tok is not None and streamed > first_tok:
+            d_s = (streamed - first_tok) / 1000.0
+        elif completed is not None and first_tok is not None and completed > first_tok and data.get("finish") == "stop":
+            d_s = (completed - first_tok) / 1000.0
+        else:
+            d_s = None
+
+        _accumulate_speed_sample(
+            out,
+            prefill_tokens=s_in,
+            prefill_s=p_s,
+            decode_tokens=d_tok if d_tok > 0 else None,
+            decode_s=d_s,
+        )
+
+    if out.get("prefill_tok_s") is None and out.get("decode_tok_s") is None:
+        return None
+    return out
 
 
 def _add_opt_int(current: int | None, delta: Any) -> int | None:
@@ -677,6 +911,7 @@ def _parse_opencode_jsonl(raw_stdout: str) -> tuple[str, dict[str, int | None]]:
                 last_ctx, explicit_compaction_pending, _ = _update_context_and_check_compaction(
                     metrics, step_ctx, last_ctx, explicit_compaction_pending
                 )
+                _extract_explicit_opencode_speed(metrics, event, part, s_in, s_out, s_reas)
 
     if parsed_events == 0:
         return raw_stdout, metrics
@@ -797,14 +1032,26 @@ class _OpencodeStreamObserver:
         on_event: Callable[[str, dict[str, Any]], None] | None,
         *,
         on_step_progress: Callable[[int, str], None] | None = None,
+        opencode_session_id_getter: Callable[[], str | None] | None = None,
+        run_started_ms: int | None = None,
+        agent_name: str | None = None,
     ) -> None:
         self._on_event = on_event
         self._on_step_progress = on_step_progress
+        self._opencode_session_id_getter = opencode_session_id_getter
+        self._run_started_ms = run_started_ms
+        self._agent_name = agent_name
         self._metrics = _empty_metrics()
         self._turns = 0
         self._tool_calls = 0
         self._last_ctx: int | None = None
         self._explicit_compaction_pending = False
+        self._step_start_ts: float = time.monotonic()
+        self._first_tok_ts: float | None = None
+        self._last_stream_ts: float | None = None
+
+    def get_speed_metrics(self) -> dict[str, Any]:
+        return {k: self._metrics.get(k) for k in _SPEED_METRIC_KEYS if self._metrics.get(k) is not None}
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         if self._on_event is not None:
@@ -835,6 +1082,7 @@ class _OpencodeStreamObserver:
 
         ev_type = str(event.get("type") or "")
         part = event.get("part") if isinstance(event.get("part"), dict) else {}
+        ev_ts = _extract_event_ts_s(event, part)
 
         if ev_type in ("step_start", "tool_use") and self._turns > 0 and self._on_step_progress is not None:
             self._on_step_progress(self._turns, "next_step")
@@ -852,11 +1100,27 @@ class _OpencodeStreamObserver:
             self._emit("compaction", comp)
             self._emit_metrics()
 
-        if ev_type == "text":
+        if ev_type == "step_start":
+            self._step_start_ts = ev_ts
+            self._first_tok_ts = None
+            self._last_stream_ts = None
+        elif ev_type == "text":
+            t_obj = part.get("time") if isinstance(part.get("time"), dict) else {}
+            t_start = _ms_to_seconds(t_obj.get("start") or t_obj.get("created")) or ev_ts
+            t_end = _ms_to_seconds(t_obj.get("end") or t_obj.get("completed")) or ev_ts
+            if self._first_tok_ts is None:
+                self._first_tok_ts = t_start
+            self._last_stream_ts = t_end
             chunk = part.get("text") if isinstance(part.get("text"), str) else event.get("text")
             if isinstance(chunk, str) and chunk:
                 self._emit("text", {"text": chunk})
         elif ev_type in ("reasoning", "thinking"):
+            t_obj = part.get("time") if isinstance(part.get("time"), dict) else {}
+            t_start = _ms_to_seconds(t_obj.get("start") or t_obj.get("created")) or ev_ts
+            t_end = _ms_to_seconds(t_obj.get("end") or t_obj.get("completed")) or ev_ts
+            if self._first_tok_ts is None:
+                self._first_tok_ts = t_start
+            self._last_stream_ts = t_end
             chunk = part.get("text") if isinstance(part.get("text"), str) else (event.get("text") or event.get("thinking"))
             if isinstance(chunk, str) and chunk:
                 self._emit("thinking", {"text": chunk})
@@ -916,6 +1180,34 @@ class _OpencodeStreamObserver:
                         self._metrics, step_ctx, self._last_ctx, self._explicit_compaction_pending
                     )
                 )
+                if not _extract_explicit_opencode_speed(self._metrics, event, part, s_in, s_out, s_reas):
+                    oc_sid = self._opencode_session_id_getter() if self._opencode_session_id_getter is not None else None
+                    db_speed = (
+                        _query_opencode_db_speed_metrics(
+                            oc_sid,
+                            min_created_ms=(self._run_started_ms - 1000) if self._run_started_ms else None,
+                            agent_filter=self._agent_name,
+                        )
+                        if oc_sid
+                        else None
+                    )
+                    if db_speed is not None:
+                        _merge_speed_metrics(self._metrics, db_speed, overwrite=True)
+                    elif self._first_tok_ts is not None:
+                        p_s = self._first_tok_ts - self._step_start_ts
+                        d_end = self._last_stream_ts if self._last_stream_ts is not None else ev_ts
+                        d_s = d_end - self._first_tok_ts
+                        d_tok = (s_out or 0) + (s_reas or 0)
+                        _accumulate_speed_sample(
+                            self._metrics,
+                            prefill_tokens=s_in,
+                            prefill_s=p_s if p_s >= 0.02 else None,
+                            decode_tokens=d_tok if d_tok > 0 else None,
+                            decode_s=d_s if d_s >= 0.02 else None,
+                        )
+            self._step_start_ts = ev_ts
+            self._first_tok_ts = None
+            self._last_stream_ts = None
             if heuristic_comp is not None:
                 self._emit("compaction", heuristic_comp)
             self._emit_metrics()
@@ -942,6 +1234,12 @@ class _PiStreamObserver:
         self._seen_exec_start_ids: set[str] = set()
         self._last_ctx: int | None = None
         self._explicit_compaction_pending = False
+        self._step_start_ts: float = time.monotonic()
+        self._first_tok_ts: float | None = None
+        self._last_stream_ts: float | None = None
+
+    def get_speed_metrics(self) -> dict[str, Any]:
+        return {k: self._metrics.get(k) for k in _SPEED_METRIC_KEYS if self._metrics.get(k) is not None}
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         if self._on_event is not None:
@@ -967,6 +1265,7 @@ class _PiStreamObserver:
             return
 
         ev_type = str(event.get("type") or "")
+        ev_ts = _extract_event_ts_s(event)
         if self._turns > 0 and self._on_step_progress is not None:
             msg_hdr = event.get("message") if isinstance(event.get("message"), dict) else {}
             if ev_type in ("turn_start", "tool_execution_start") or (
@@ -987,9 +1286,21 @@ class _PiStreamObserver:
             self._emit("compaction", comp)
             self._emit_metrics()
 
-        if ev_type == "message_update":
+        if ev_type == "turn_start" or (
+            ev_type == "message_start"
+            and isinstance(event.get("message"), dict)
+            and event["message"].get("role") == "assistant"
+        ):
+            self._step_start_ts = ev_ts
+            self._first_tok_ts = None
+            self._last_stream_ts = None
+        elif ev_type == "message_update":
             ame = event.get("assistantMessageEvent") if isinstance(event.get("assistantMessageEvent"), dict) else {}
             sub_type = str(ame.get("type") or "")
+            if sub_type in ("text_delta", "thinking_delta", "toolcall_start", "toolcall_delta", "toolcall_end"):
+                if self._first_tok_ts is None:
+                    self._first_tok_ts = ev_ts
+                self._last_stream_ts = ev_ts
             if sub_type == "text_delta" and isinstance(ame.get("delta"), str) and ame["delta"]:
                 self._emitted_delta_for_turn = True
                 self._emit("text", {"text": ame["delta"]})
@@ -1090,6 +1401,32 @@ class _PiStreamObserver:
                             self._metrics, step_ctx, self._last_ctx, self._explicit_compaction_pending
                         )
                     )
+                    if self._first_tok_ts is not None:
+                        p_s = self._first_tok_ts - self._step_start_ts
+                        d_end = self._last_stream_ts if self._last_stream_ts is not None else ev_ts
+                        d_s = d_end - self._first_tok_ts
+                        d_tok = (s_out or 0) + (s_reas or 0)
+                        if (
+                            s_cache is not None
+                            and s_cache > 0
+                            and s_in is not None
+                            and s_tot is not None
+                            and abs(s_in + (s_out or 0) + (s_reas or 0) - s_tot)
+                            <= abs(s_in + s_cache + (s_out or 0) + (s_reas or 0) - s_tot)
+                        ):
+                            prefill_n = max(0, s_in - s_cache)
+                        else:
+                            prefill_n = s_in
+                        _accumulate_speed_sample(
+                            self._metrics,
+                            prefill_tokens=prefill_n if (prefill_n and prefill_n > 0) else None,
+                            prefill_s=p_s if p_s >= 0.02 else None,
+                            decode_tokens=d_tok if d_tok > 0 else None,
+                            decode_s=d_s if d_s >= 0.02 else None,
+                        )
+                self._step_start_ts = ev_ts
+                self._first_tok_ts = None
+                self._last_stream_ts = None
                 if heuristic_comp is not None:
                     self._emit("compaction", heuristic_comp)
                 self._emit_metrics()
@@ -1108,11 +1445,11 @@ def build_opencode_provider_overlay(
         "tool_call": True,
         "temperature": False,
         "reasoning": role.reasoning,
-        "interleaved": {"field": "reasoning_content"},
         "modalities": {"input": ["text"], "output": ["text"]},
         "limit": {"context": role.context_window, "output": role.max_tokens},
     }
     if role.reasoning:
+        model_entry["interleaved"] = {"field": "reasoning_content"}
         model_entry["variants"] = {
             "low": {"reasoningEffort": "low"},
             "medium": {"reasoningEffort": "medium"},
@@ -1363,6 +1700,9 @@ def _run_managed_subprocess(
         raw_stderr = "".join(stderr_lines)
         duration = round(time.monotonic() - started, 2)
         parsed_text, metrics = parser(raw_stdout)
+        obs_speed_fn = getattr(active_observer, "get_speed_metrics", None)
+        if callable(obs_speed_fn):
+            _merge_speed_metrics(metrics, obs_speed_fn(), overwrite=False)
 
         if cancel_event is not None and cancel_event.is_set():
             return {
@@ -1423,6 +1763,9 @@ def _run_managed_subprocess(
             t_err.join(timeout=1.0)
         raw_stdout = "".join(stdout_lines)
         partial_text, partial_metrics = parser(raw_stdout) if raw_stdout else ("", _empty_metrics())
+        obs_speed_fn = getattr(active_observer, "get_speed_metrics", None)
+        if callable(obs_speed_fn):
+            _merge_speed_metrics(partial_metrics, obs_speed_fn(), overwrite=False)
         notice = f"Timed out after {timeout_seconds}s running role '{role_name}' on {runner_name}."
         combined_out = (
             f"{notice}\n\n{sanitize_output(partial_text, max_output_chars)}"
@@ -1534,9 +1877,16 @@ def run_opencode(
     ])
 
     captured_sid: dict[str, str | None] = {"value": session_id or None}
+    run_started_ms = int(time.time() * 1000)
 
     def _make_observer(on_step_progress: Callable[[int, str], None]) -> Callable[[str], None]:
-        inner_observer = _OpencodeStreamObserver(on_event, on_step_progress=on_step_progress)
+        inner_observer = _OpencodeStreamObserver(
+            on_event,
+            on_step_progress=on_step_progress,
+            opencode_session_id_getter=lambda: captured_sid["value"],
+            run_started_ms=run_started_ms,
+            agent_name=role.opencode_agent,
+        )
 
         def _observer(raw_line: str) -> None:
             if captured_sid["value"] is None:
@@ -1552,6 +1902,7 @@ def run_opencode(
                             captured_sid["value"] = sid
             inner_observer(raw_line)
 
+        _observer.get_speed_metrics = inner_observer.get_speed_metrics  # type: ignore[attr-defined]
         return _observer
 
     result = _run_managed_subprocess(
@@ -1569,6 +1920,14 @@ def run_opencode(
         line_observer_factory=_make_observer,
         max_steps=role.max_steps,
     )
+    if captured_sid["value"]:
+        db_speed = _query_opencode_db_speed_metrics(
+            captured_sid["value"],
+            min_created_ms=run_started_ms - 1000,
+            agent_filter=role.opencode_agent,
+        )
+        if db_speed is not None and isinstance(result.get("metrics"), dict):
+            _merge_speed_metrics(result["metrics"], db_speed, overwrite=True)
     result["opencode_session_id"] = captured_sid["value"]
     return result
 

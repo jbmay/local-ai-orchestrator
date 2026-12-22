@@ -99,13 +99,20 @@ class DashboardApp:
         self._probe_cache: dict[str, Any] = {}
         self._benchmark_lock = threading.Lock()
         self._benchmark_running = False
+        self._benchmark_cancelling = False
+        self._benchmark_cancel_event: threading.Event | None = None
+        self._benchmark_progress: dict[str, Any] | None = None
         self._benchmark_thread: threading.Thread | None = None
         self._last_benchmark: dict[str, Any] | None = None
 
     def close(self) -> None:
         t: threading.Thread | None
+        cancel_ev: threading.Event | None
         with self._benchmark_lock:
             t = self._benchmark_thread
+            cancel_ev = self._benchmark_cancel_event
+        if cancel_ev is not None:
+            cancel_ev.set()
         if t is not None and t.is_alive():
             t.join(timeout=3.0)
         self.store.close()
@@ -153,7 +160,9 @@ class DashboardApp:
                 if isinstance(r_item, dict) and r_item.get("role"):
                     queue_role_meta[str(r_item["role"])] = r_item
 
-        role_names = sorted(set(cfg.roles.keys()) | set(observed_meta.keys()) | set(queue_role_meta.keys()))
+        all_known_roles = set(cfg.roles.keys()) | set(observed_meta.keys()) | set(queue_role_meta.keys())
+        local_configured_only = self.mode == "local" and cfg.exists and cfg.load_error is None
+        role_names = sorted(cfg.roles.keys()) if local_configured_only else sorted(all_known_roles)
         if not role_names:
             return []
 
@@ -172,7 +181,7 @@ class DashboardApp:
         perf_stats = self.store.get_role_perf_stats(role_names, contention_by_role=contention_by_role)
 
         active_by_endpoint: dict[str, int] = {}
-        for r_name in role_names:
+        for r_name in all_known_roles:
             obs = observed_meta.get(r_name) or {}
             if r_name in cfg.roles:
                 ep_name = cfg.roles[r_name].endpoint
@@ -257,12 +266,32 @@ class DashboardApp:
         if self.mode != "local":
             return False, 403, {"ok": False, "error": "Role benchmarking is disabled in read-only hub mode."}
         opts = options or {}
+        raw_ctx = opts.get("context_sizes")
+        ctx_sizes: list[int] | None = None
+        if isinstance(raw_ctx, list):
+            ctx_sizes = []
+            for item in raw_ctx:
+                if isinstance(item, bool):
+                    continue
+                try:
+                    ctx_sizes.append(int(item))
+                except (TypeError, ValueError):
+                    continue
+        cancel_ev = threading.Event()
         with self._benchmark_lock:
             if self._benchmark_running:
                 return False, 409, {"ok": False, "error": "A role benchmark is already running."}
             self._benchmark_running = True
+            self._benchmark_cancelling = False
+            self._benchmark_cancel_event = cancel_ev
+            self._benchmark_progress = {"completed_steps": 0, "total_steps": 0, "points": []}
 
         cfg = load_config(self.config_path)
+
+        def _on_progress(snap: dict[str, Any]) -> None:
+            with self._benchmark_lock:
+                self._benchmark_progress = dict(snap)
+            self.notify()
 
         def _worker() -> None:
             try:
@@ -279,6 +308,10 @@ class DashboardApp:
                     wake=bool(opts.get("wake", True)),
                     seed_store=bool(opts.get("seed_store", True)),
                     timeout_seconds=int(opts.get("timeout_seconds", 180)),
+                    cancel_event=cancel_ev,
+                    context_sizes=ctx_sizes,
+                    cache_bust=bool(opts.get("cache_bust", True)),
+                    on_progress=_on_progress,
                 )
                 with self._benchmark_lock:
                     self._last_benchmark = report
@@ -288,6 +321,9 @@ class DashboardApp:
             finally:
                 with self._benchmark_lock:
                     self._benchmark_running = False
+                    self._benchmark_cancelling = False
+                    self._benchmark_cancel_event = None
+                    self._benchmark_progress = None
                 self.notify()
 
         th = threading.Thread(target=_worker, name="local-ai-dashboard-benchmark", daemon=True)
@@ -296,6 +332,18 @@ class DashboardApp:
         th.start()
         self.notify()
         return True, 202, {"ok": True, "started": True}
+
+    def cancel_benchmark(self) -> tuple[bool, int, dict[str, Any]]:
+        if self.mode != "local":
+            return False, 403, {"ok": False, "error": "Role benchmarking is disabled in read-only hub mode."}
+        with self._benchmark_lock:
+            if not self._benchmark_running or self._benchmark_cancel_event is None:
+                return False, 409, {"ok": False, "error": "No role benchmark is currently running."}
+            self._benchmark_cancelling = True
+            cancel_ev = self._benchmark_cancel_event
+        cancel_ev.set()
+        self.notify()
+        return True, 200, {"ok": True, "cancelling": True}
 
     def build_overview(
         self,
@@ -370,10 +418,25 @@ class DashboardApp:
             _enrich_session_limits(item, cfg)
             if item.get("role"):
                 all_roles.add(str(item["role"]))
+            item_metrics = item.get("metrics")
+            pe_info = item_metrics.get("plan_execute") if isinstance(item_metrics, dict) else None
+            if isinstance(pe_info, dict):
+                for agent_key in ("planner", "executor"):
+                    agent_meta = pe_info.get(agent_key)
+                    if isinstance(agent_meta, dict) and agent_meta.get("role"):
+                        all_roles.add(str(agent_meta["role"]))
 
         with self._benchmark_lock:
             benchmark_running = self._benchmark_running
+            benchmark_cancelling = self._benchmark_cancelling
+            benchmark_progress = dict(self._benchmark_progress) if self._benchmark_progress is not None else None
             last_benchmark = self._last_benchmark
+
+        persisted_benchmarks = (
+            self.store.list_role_benchmarks(sorted(cfg.roles.keys()))
+            if (self.mode == "local" and cfg.exists and cfg.load_error is None)
+            else self.store.list_role_benchmarks()
+        )
 
         return {
             "mode": self.mode,
@@ -393,6 +456,9 @@ class DashboardApp:
             "worker_roles": worker_roles,
             "work_queues": work_queues,
             "benchmark_running": benchmark_running,
+            "benchmark_cancelling": benchmark_cancelling,
+            "benchmark_progress": benchmark_progress,
+            "persisted_benchmarks": persisted_benchmarks,
             "last_benchmark": last_benchmark,
         }
 
@@ -605,6 +671,11 @@ class _DashboardHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(code, payload)
             return
 
+        if path == "/api/v1/benchmark/cancel":
+            _, code, payload = app.cancel_benchmark()
+            self._send_json(code, payload)
+            return
+
         if path.startswith("/api/v1/sessions/") and path.endswith("/cancel"):
             if app.mode != "local":
                 self._send_json(403, {"ok": False, "error": "Cancel is disabled in read-only hub mode."})
@@ -735,6 +806,9 @@ class _DashboardHandler(http.server.BaseHTTPRequestHandler):
                 "projects": ov.get("projects"),
                 "parent_sessions": ov.get("parent_sessions"),
                 "benchmark_running": ov.get("benchmark_running"),
+                "benchmark_cancelling": ov.get("benchmark_cancelling"),
+                "benchmark_progress": ov.get("benchmark_progress"),
+                "persisted_benchmarks": ov.get("persisted_benchmarks"),
                 "last_benchmark": ov.get("last_benchmark"),
                 "worker_roles": ov.get("worker_roles"),
                 "work_queues": ov.get("work_queues"),

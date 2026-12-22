@@ -37,8 +37,14 @@ jobs:
         with:
           python-version: "3.13"
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Run unit tests
-        run: python3 -m unittest discover -s tests -v
+        run: |
+          python3 -m unittest discover -s tests -v
+          node --test plugins/opencode-orchestrator/orchestrator.test.mjs
 
       - name: Package release bundles & checksums
         run: |
@@ -52,7 +58,7 @@ jobs:
           cp -a bin/* "${FULL_STAGE}/bin/"
           chmod 755 "${FULL_STAGE}/bin/"*
           cp -a src/*.py "${FULL_STAGE}/src/"
-          cp -a plugin.json rules skills prompts agents examples LICENSE README.md version.txt "${FULL_STAGE}/"
+          cp -a plugin.json rules skills prompts agents plugins examples LICENSE README.md version.txt "${FULL_STAGE}/"
           if [ -f CHANGELOG.md ]; then
             cp -a CHANGELOG.md "${FULL_STAGE}/"
           fi

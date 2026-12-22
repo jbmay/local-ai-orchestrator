@@ -21,7 +21,9 @@ A hardware-agnostic MCP server, CLI toolkit, and [Antigravity (`agy`)](https://a
 | `local_ai_status()` | Inspect configured endpoints, live loaded/available models, mutual-exclusivity flags, wake capabilities, roles, and available backends. |
 | `run_worker(role, prompt, cwd?, backend?, reasoning_effort?, wake?, timeout_seconds?)` | Run a single scoped worker or read-only scout for any configured role, with automatic wake + pre-warming. |
 | `run_parallel_workers(role? \| roles?, tasks, role_concurrency?, ...)` | Wake and pre-warm one or more roles across endpoints concurrently, then drive a shared EFT work-stealing queue with `weight` hints and intra-wave `depends_on` DAGs. |
+| `benchmark_roles(roles?, mode?, samples?, max_tokens?, ...)` | Run out-of-band throughput/concurrency benchmarks (`local-ai-benchmark`) and seed SQLite EWMA baselines for EFT scheduling. |
 | `wake_endpoint(endpoint, action?)` | Check status (`"status"`) or wake (`"ensure"`) any configured endpoint with a wake hook. |
+| `worker_session(action, session_id?, wait_seconds?, limit?)` | List active/recent SQLite-backed worker sessions, attach/wait after a client disconnect, or cancel a running/orphaned worker. |
 
 ## Quick Start (Linux / macOS — Non-NixOS)
 
@@ -50,7 +52,7 @@ Add `local-ai-orchestrator` to your flake inputs:
 ```nix
 {
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     local-ai-orchestrator = {
       url = "github:jbmay/local-ai-orchestrator";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -62,16 +64,15 @@ Add `local-ai-orchestrator` to your flake inputs:
 Import `inputs.local-ai-orchestrator.homeManagerModules.default` in your Home Manager config and declare your endpoints and roles:
 
 ```nix
-{ inputs, pkgs, ... }:
+{ pkgs, ... }:
 {
   imports = [ inputs.local-ai-orchestrator.homeManagerModules.default ];
 
   programs.local-ai-orchestrator = {
     enable = true;
     defaultBackend = "opencode";
+    # Optional: include opencode, pi, or uv on the wrapped PATHs from nixpkgs or your flake inputs
     extraRuntimePackages = [
-      inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.opencode
-      inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.pi
       pkgs.uv
     ];
 
@@ -181,8 +182,10 @@ Key capabilities:
 - **No premature wall-clock kills:** `--timeout` defaults to `0` (disabled), bounded by `--max-steps` (default `100`), per-worker timeouts, and cascade-cancelling manual **Cancel** in `local-ai-dashboard` (which renders nested Orchestrator → Waves → Workers trees).
 - **Heterogeneous EFT work-stealing waves:** Both `run_parallel_workers(roles=[...], tasks=[...])` and `local-ai-wave role1,role2` share a speed-aware work-stealing queue (using rolling 1-slot normalized `ewma_tok_s` / `ewma_duration_s` and per-endpoint `contention_factor`, default `0.45`), Longest-Processing-Time-First (`weight`) ordering, and intra-wave `depends_on` DAG links.
 - **Ambiguity toggle:** `--ambiguity-policy decide` (default) resolves ambiguities autonomously and logs them in `## Decisions Made` / `--decisions-file`; `--ambiguity-policy block` stops on genuine ambiguities and returns `## Blockers` to wake `agy`.
+- **Single-session Plan-Execute mode (`--mode plan-execute`) & bundled OpenCode plugin ([plugins/opencode-orchestrator/](plugins/opencode-orchestrator/README.md)):** Drive Planner <-> Executor model switching over one shared OpenCode session (`local-ai-orchestrate --mode plan-execute --orchestrator <planner-role> --executor <executor-role>`). `./scripts/install.sh` installs the plugin to `~/.config/opencode/plugins/orchestrator.js` (with optional `--planner-role` / `--executor-role` seeding) and Home Manager exposes `programs.local-ai-orchestrator.opencodeOrchestrator`.
+- **Role benchmarking (`local-ai-benchmark`):** Measure single-slot and multi-slot `tok/s` and prefill curves (`local-ai-benchmark --roles ... --context-sizes 0,8192,32768`) to seed SQLite EWMA baselines for EFT scheduling.
 
-On NixOS, set `programs.local-ai-orchestrator.agyPackage = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.antigravity-cli;` if you want `agy` bundled onto `agy-delegate`'s `PATH` automatically.
+On NixOS, set `programs.local-ai-orchestrator.agyPackage = ...;` if you want your `agy` CLI package bundled onto `agy-delegate`'s `PATH` automatically.
 
 ## Live Monitoring Dashboard (`local-ai-dashboard`)
 
