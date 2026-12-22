@@ -24,7 +24,7 @@ ROLE_MODES = ("read-only", "edit")
 WAKE_TYPES = ("upsnap", "command")
 TASK_WEIGHTS = ("heavy", "normal", "light")
 TASK_WEIGHT_MULTIPLIERS = {"heavy": 1.8, "normal": 1.0, "light": 0.55}
-__version__ = "0.1.0"  # x-release-please-version
+__version__ = "0.1.1"  # x-release-please-version
 
 
 def repo_root() -> Path:
